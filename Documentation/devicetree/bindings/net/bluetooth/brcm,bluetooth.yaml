@@ -36,6 +36,7 @@ properties:
               - infineon,cyw43439-bt
           - const: brcm,bcm4329-bt
       - enum:
+          - apple,d21-bcm4357b1-bt
           - apple,j81-bcm4350c2-bt
           - apple,n66-bcm4350c5-bt
           - apple,n102-bcm4345b1-bt
@@ -50,6 +51,7 @@ properties:
           - brcm,bcm4345c5
           - brcm,bcm43540-bt
           - brcm,bcm4355c1-bt
+          - brcm,bcm4357-bt
           - brcm,bcm4335a0
           - brcm,bcm4349-bt
           - cypress,cyw4373a0-bt
