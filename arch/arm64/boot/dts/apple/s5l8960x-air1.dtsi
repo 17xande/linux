@@ -15,10 +15,14 @@
 	chassis-type = "tablet";
 
 	/*
-	 * The speakers: the CS42L81 on SPI3 (control) and MCA0 (data), as in
-	 * Apple's /arm-io/spi3/audio-codec and /arm-io/mca0/audio-codec, the
-	 * same in the J71, J72 and J73 trees. The codec drives both speakers
-	 * as one stereo pair. Headphones and microphones are not described
+	 * The speakers and the built-in microphones: the CS42L81 on SPI3
+	 * (control) and MCA0 (data), as in Apple's /arm-io/spi3/audio-codec
+	 * and /arm-io/mca0/audio-codec. The codec drives both speakers as one
+	 * stereo pair. The two microphones are digital ones on the codec's
+	 * DMIC1 pair: the audio-codec node names them dmic1a-intmic ("imic")
+	 * and dmic1b-intmic ("smic"), the same in the J71 and J72 trees and
+	 * the same pair the iPad 5 records from. Headphones (ADT hpout-hp,
+	 * with the headset switches ext_sw1 and ext_sw2) are not described
 	 * yet.
 	 */
 	sound {
@@ -27,8 +31,11 @@
 		simple-audio-card,format = "i2s";
 		simple-audio-card,bitclock-master = <&codec_dai>;
 		simple-audio-card,frame-master = <&codec_dai>;
-		simple-audio-card,widgets = "Speaker", "Speakers";
-		simple-audio-card,routing = "Speakers", "SPKOUT";
+		simple-audio-card,widgets = "Speaker", "Speakers",
+					    "Microphone", "Internal Mic";
+		simple-audio-card,routing = "Speakers", "SPKOUT",
+					    "DMIC1A", "Internal Mic",
+					    "DMIC1B", "Internal Mic";
 		simple-audio-card,pin-switches = "Speakers";
 
 		simple-audio-card,cpu {
@@ -99,6 +106,11 @@
 			debounce-interval = <50>;
 		};
 	};
+};
+
+/* The G6430: firmware boot, commands and runtime PM run on the J71 */
+&gpu {
+	status = "okay";
 };
 
 &framebuffer0 {
@@ -430,9 +442,13 @@
 		reset-gpios = <&pinctrl 66 GPIO_ACTIVE_LOW>;
 		/*
 		 * Measured on a J71: flat screen up z = +1 g, upright (Home
-		 * down) y = -1 g, landscape with Home on the right x = +1 g.
-		 * That is already iio-sensor-proxy's frame: with this matrix
-		 * Omarchy A rotates correctly in all four orientations.
+		 * down) y = -1 g, landscape with Home on the right x = -1 g
+		 * and with Home on the left x = +1 g. So +x points to the left
+		 * edge, +y to the Home end and +z out of the screen. That is
+		 * already iio-sensor-proxy's frame: with this matrix Omarchy A
+		 * rotates correctly in all four orientations. The gyroscope
+		 * has the same axes: a positive rate is a right-hand turn
+		 * about the accelerometer's own axis, on all three.
 		 */
 		mount-matrix = "1", "0", "0",
 			       "0", "1", "0",
