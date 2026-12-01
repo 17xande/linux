@@ -1495,7 +1495,8 @@ static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 	 * aborts.  We don't even bother to allocate a struct request
 	 * for them but rather special case them here.
 	 */
-	if (unlikely(nvme_is_aen_req(nvmeq->qid, command_id))) {
+	if (unlikely(!nvmeq->qid && nvme_tag_from_cid(command_id) >=
+		     nvmeq->dev->ctrl.aq_depth - NVME_NR_AEN_COMMANDS)) {
 		nvme_complete_async_event(&nvmeq->dev->ctrl,
 				cqe->status, &cqe->result);
 		return;
@@ -1726,7 +1727,8 @@ static void nvme_pci_submit_async_event(struct nvme_ctrl *ctrl)
 	struct nvme_command c = { };
 
 	c.common.opcode = nvme_admin_async_event;
-	c.common.command_id = NVME_AQ_BLK_MQ_DEPTH;
+	/* NVME_AQ_BLK_MQ_DEPTH unless the admin queue was shrunk */
+	c.common.command_id = ctrl->aq_depth - NVME_NR_AEN_COMMANDS;
 
 	spin_lock(&nvmeq->sq_lock);
 	nvme_sq_copy_cmd(nvmeq, &c);
@@ -2418,7 +2420,7 @@ static int nvme_pci_configure_admin_queue(struct nvme_dev *dev)
 			"controller reset completed after pcie flr\n");
 	}
 
-	result = nvme_alloc_queue(dev, 0, NVME_AQ_DEPTH);
+	result = nvme_alloc_queue(dev, 0, dev->ctrl.aq_depth);
 	if (result)
 		return result;
 
@@ -3299,8 +3301,8 @@ static int nvme_pci_enable(struct nvme_dev *dev)
 	 * big enough so that we get 32 tags for the admin queue
 	 */
 	if ((dev->ctrl.quirks & NVME_QUIRK_SHARED_TAGS) &&
-	    (dev->q_depth < (NVME_AQ_DEPTH + 2))) {
-		dev->q_depth = NVME_AQ_DEPTH + 2;
+	    (dev->q_depth < (dev->ctrl.aq_depth + 2))) {
+		dev->q_depth = dev->ctrl.aq_depth + 2;
 		dev_warn(dev->ctrl.device, "IO queue depth clamped to %d\n",
 			 dev->q_depth);
 	}
@@ -3890,6 +3892,8 @@ static struct nvme_dev *nvme_pci_alloc_dev(struct pci_dev *pdev,
 			     quirks);
 	if (ret)
 		goto out_put_device;
+	if (dev->dma_ops && dev->dma_ops->admin_queue_depth)
+		dev->ctrl.aq_depth = dev->dma_ops->admin_queue_depth;
 
 	if (dev->ctrl.quirks & NVME_QUIRK_DMA_ADDRESS_BITS_48)
 		dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(48));
