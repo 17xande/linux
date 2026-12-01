@@ -9,22 +9,31 @@
 
 #include <linux/kernel.h>
 
+#include <linux/base64.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/completion.h>
 #include <linux/clk.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
+#include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/property.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
 #include <linux/math64.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 struct hxt_metrics {
     int left, right;
@@ -41,6 +50,10 @@ struct hxt_metrics {
 #define HXT_IOC_SET_DL          _IOW(HXT_IOC_MAGIC, 7, __u32)
 
 #define MAX_DATA_CHUNK          16384
+#define HXT_CALIBRATION_FW      "mtcal.bin"
+#define HXT_HBPP_CAL_CHUNK       0x3f0
+#define HXT_HBPP_DATA_ACK        0x4bc1
+#define HXT_HBPP_WRITE_ACK       0x4ad1
 
 /* Tracing for the bring-up: every command sent after the firmware upload and
  * the digitizer's answer, every ATTN with the phase it arrived in, every frame
@@ -60,6 +73,8 @@ MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
 
 struct hx_touch_data {
     struct mutex mutex;
+    struct rw_semaphore misc_sem;
+    struct kref ref;
     struct clk *clk;
     struct spi_device *spi;
     struct miscdevice misc_dev;
@@ -72,6 +87,14 @@ struct hx_touch_data {
     struct regulator *regu_core;
     struct regulator *regu_pmuclk;
     struct completion irq_done;
+    struct work_struct boot_work;
+    const char *firmware_name;
+    u32 execute_addr;
+    u32 cal_addr;
+    u32 fll_mval;
+    u8 scan_start[4];
+    bool powered;
+    bool removed;
     u32 generation;
     int misc_dev_inuse;
     int ready;
@@ -86,6 +109,18 @@ struct hx_touch_data {
 };
 
 #define miscdev_to_hxt(md) container_of(md, struct hx_touch_data, misc_dev)
+
+static void hx_touch_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct hx_touch_data, ref));
+}
+
+static void hx_touch_put(void *data)
+{
+	struct hx_touch_data *hxt = data;
+
+	kref_put(&hxt->ref, hx_touch_free);
+}
 
 /* A frame's payload, as P105's digitizer sends it and iOS 8.4.1 reads it
  * (logs/ios-mtlog1.txt; docs/research/p105-z2-boot.md): [16] is the number
@@ -185,14 +220,16 @@ static u16 hx_touch_sum16(const u8 *p, unsigned n)
 static int hx_touch_xfer(struct hx_touch_data *hxt, const u8 *tx, u8 *rx, unsigned n)
 {
     struct spi_transfer xfer = { .tx_buf = tx, .rx_buf = rx, .len = n };
-    int ret;
+    int ret, cs_ret;
 
-    gpiod_direction_output(hxt->gpiod_cs, 0);
+    ret = gpiod_direction_output(hxt->gpiod_cs, 0);
+    if (ret)
+        return ret;
     usleep_range(1000, 1200);
     ret = spi_sync_transfer(hxt->spi, &xfer, 1);
-    gpiod_direction_output(hxt->gpiod_cs, 1);
+    cs_ret = gpiod_direction_output(hxt->gpiod_cs, 1);
     usleep_range(1000, 1200);
-    return ret;
+    return ret ?: cs_ret;
 }
 
 #define Z2_MAX_PACKET   1944    /* device info e2: 0x798 */
@@ -308,102 +345,121 @@ static irqreturn_t hx_touch_irq_handler(int irq, void *dev_id)
     return IRQ_HANDLED;
 }
 
+static int hx_touch_power_on(struct hx_touch_data *hxt)
+{
+	int ret;
+
+	/* ADT function-clock_enable-pmu, on boards that use the PMU clock. */
+	if (hxt->regu_pmuclk) {
+		ret = regulator_enable(hxt->regu_pmuclk);
+		if (ret)
+			return ret;
+		usleep_range(5000, 6000);
+	}
+
+	ret = regulator_enable(hxt->regu_hv);
+	if (ret)
+		goto disable_pmuclk;
+	usleep_range(5000, 6000);
+
+	ret = regulator_enable(hxt->regu_core);
+	if (ret)
+		goto disable_hv;
+	usleep_range(5000, 6000);
+
+	ret = gpiod_direction_output(hxt->gpiod_reset, 0);
+	if (ret)
+		goto disable_core;
+	ret = gpiod_direction_output(hxt->gpiod_cs, 1);
+	if (ret)
+		goto disable_core;
+	ret = clk_prepare_enable(hxt->clk);
+	if (ret)
+		goto disable_core;
+	usleep_range(2000, 2500);
+
+	hxt->read_tag = 0;
+	hxt->nirq = hxt->nxfer = hxt->nbytes = hxt->nframes = hxt->nretries = 0;
+	hxt->powered = true;
+	enable_irq(hxt->virq);
+	return 0;
+
+disable_core:
+	regulator_disable(hxt->regu_core);
+disable_hv:
+	regulator_disable(hxt->regu_hv);
+disable_pmuclk:
+	if (hxt->regu_pmuclk)
+		regulator_disable(hxt->regu_pmuclk);
+	return ret;
+}
+
+static void hx_touch_power_off(struct hx_touch_data *hxt)
+{
+	disable_irq(hxt->virq);
+	gpiod_direction_output(hxt->gpiod_reset, 0);
+	usleep_range(2000, 2500);
+	gpiod_direction_output(hxt->gpiod_cs, 0);
+
+	clk_disable_unprepare(hxt->clk);
+
+	usleep_range(2000, 2500);
+	regulator_disable(hxt->regu_core);
+	usleep_range(2000, 2500);
+	regulator_disable(hxt->regu_hv);
+	if (hxt->regu_pmuclk) {
+		usleep_range(2000, 2500);
+		regulator_disable(hxt->regu_pmuclk);
+	}
+
+	hxt->rx_size = hxt->rx_rdptr = 0;
+	hxt->ready = 0;
+	hxt->powered = false;
+}
+
+static int hx_touch_reset(struct hx_touch_data *hxt)
+{
+	int ret;
+
+	ret = gpiod_direction_output(hxt->gpiod_cs, 1);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1500);
+	ret = gpiod_direction_output(hxt->gpiod_reset, 0);
+	if (ret)
+		return ret;
+	usleep_range(2000, 2500);
+	return gpiod_direction_output(hxt->gpiod_reset, 1);
+}
+
 static int hx_touch_misc_dev_open(struct inode *inode, struct file *filp)
 {
-    struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
-    int ret;
+	struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
+	int ret;
 
-    pr_err("Z2-OPEN: enter\n");
-    if(hxt->misc_dev_inuse)
-        return -EBUSY;
+	guard(rwsem_write)(&hxt->misc_sem);
+	if (hxt->misc_dev_inuse)
+		return -EBUSY;
 
-    /* Rails first (over I2C, through the PMU), then reset and chip select,
-     * then the 32 kHz clock.  An older note here said reset "clobbers SCL":
-     * that was reset being put on GPIO 5, which is not the digitizer's reset
-     * at all -- the ADT's 0x0205 is pin 21.  See pinctrl-s5l8940x-gpio.c. */
-
-    /* The ADT's function-clock_enable-pmu, the one enable in the digitizer's
-     * bring-up list we used to skip.  It is PMU GPIO0, and the register is not
-     * in the LDO range at all: AppleD1946PMU::_setGPIOFunction in the 12H321
-     * kernelcache computes it as gpio + 0x61, so GPIO0 is register 0x61.  In
-     * that register 0x60 is the direction/enable field, 0x02 is the output
-     * level and 0x1d is preserved configuration.  (An earlier note in
-     * docs/research had this as 0x200/0x201 -- that is the LDO range, which is
-     * why writing there changed nothing.)
-     *
-     * Without this the Z2 comes up powered and clocked but never runs its
-     * bootloader: it drives nothing on MISO, so reads come back as our own TX,
-     * and it never pulls ATTN, so hx-touchd times out on the boot IRQ. */
-    if(hxt->regu_pmuclk) {
-        pr_err("Z2-OPEN: regulator_enable pmuclk (clock_enable-pmu, PMU GPIO0 @ 0x61)\n");
-        ret = regulator_enable(hxt->regu_pmuclk);
-        pr_err("Z2-OPEN: regu_pmuclk ret=%d\n", ret);
-        if(ret)
-            return ret;
-        usleep_range(5000, 6000);
-    }
-
-    pr_err("Z2-OPEN: regulator_enable hv\n");
-    ret = regulator_enable(hxt->regu_hv);
-    pr_err("Z2-OPEN: regu_hv ret=%d\n", ret);
-    if(ret)
-        return ret;
-    usleep_range(5000, 6000);
-    pr_err("Z2-OPEN: regulator_enable core\n");
-    ret = regulator_enable(hxt->regu_core);
-    pr_err("Z2-OPEN: regu_core ret=%d\n", ret);
-    if(ret) {
-        regulator_disable(hxt->regu_hv);
-        return ret;
-    }
-    usleep_range(5000, 6000);
-
-    pr_err("Z2-OPEN: reset=0\n");
-    gpiod_direction_output(hxt->gpiod_reset, 0);
-
-    pr_err("Z2-OPEN: cs=1\n");
-    gpiod_direction_output(hxt->gpiod_cs, 1);
-
-    pr_err("Z2-OPEN: clk_prepare_enable (Cmwp!)\n");
-    ret = clk_prepare_enable(hxt->clk);
-    pr_err("Z2-OPEN: clk ret=%d\n", ret);
-    if(ret < 0)
-        return ret;
-
-    usleep_range(2000, 2500);
-    pr_err("Z2-OPEN: enable_irq\n");
-    enable_irq(hxt->virq);
-
-    hxt->nirq = hxt->nxfer = hxt->nbytes = hxt->nframes = hxt->nretries = 0;
-    hxt->misc_dev_inuse = 1;
-    pr_err("Z2-OPEN: done\n");
-    return 0;
+	ret = hx_touch_power_on(hxt);
+	if (ret)
+		return ret;
+	hxt->misc_dev_inuse = 1;
+	kref_get(&hxt->ref);
+	return 0;
 }
 
 static int hx_touch_misc_dev_release(struct inode *inode, struct file *filp)
 {
-    struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
+	struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
 
-    disable_irq(hxt->virq);
-    gpiod_direction_output(hxt->gpiod_reset, 0);
-    usleep_range(2000, 2500);
-    gpiod_direction_output(hxt->gpiod_cs, 0);
-
-    clk_disable_unprepare(hxt->clk);
-
-    usleep_range(2000, 2500);
-    regulator_disable(hxt->regu_core);
-    usleep_range(2000, 2500);
-    regulator_disable(hxt->regu_hv);
-    if(hxt->regu_pmuclk) {
-        usleep_range(2000, 2500);
-        regulator_disable(hxt->regu_pmuclk);
-    }
-
-    hxt->rx_size = hxt->rx_rdptr = 0;
-    hxt->misc_dev_inuse = 0;
-    hxt->ready = 0;
-    return 0;
+	down_write(&hxt->misc_sem);
+	if (!READ_ONCE(hxt->removed))
+		hx_touch_power_off(hxt);
+	hxt->misc_dev_inuse = 0;
+	up_write(&hxt->misc_sem);
+	hx_touch_put(hxt);
+	return 0;
 }
 
 static ssize_t hx_touch_misc_dev_write(struct file *filp, const char __user *udata, size_t sz, loff_t *offp)
@@ -412,6 +468,10 @@ static ssize_t hx_touch_misc_dev_write(struct file *filp, const char __user *uda
     struct spi_transfer xfer = { 0 };
     unsigned long retsz;
     int ret;
+
+    guard(rwsem_read)(&hxt->misc_sem);
+    if (READ_ONCE(hxt->removed))
+        return -ENODEV;
 
     mutex_lock(&hxt->mutex);
     if(hxt->ready) {
@@ -459,6 +519,10 @@ static ssize_t hx_touch_misc_dev_read(struct file *filp, char __user *udata, siz
     struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
     unsigned long ret;
 
+    guard(rwsem_read)(&hxt->misc_sem);
+    if (READ_ONCE(hxt->removed))
+        return -ENODEV;
+
     mutex_lock(&hxt->mutex);
     if(hxt->ready) {
         mutex_unlock(&hxt->mutex);
@@ -489,6 +553,11 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
 {
     struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
     unsigned long timeout;
+    int ret;
+
+    guard(rwsem_read)(&hxt->misc_sem);
+    if (READ_ONCE(hxt->removed))
+        return -ENODEV;
 
     switch(cmd) {
     case HXT_IOC_SET_CS:
@@ -508,13 +577,9 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
     case HXT_IOC_RESET:
         mutex_lock(&hxt->mutex);
         hxt->ready = 0;
-        gpiod_direction_output(hxt->gpiod_cs, 1);
-        usleep_range(1000, 1500);
-        gpiod_direction_output(hxt->gpiod_reset, 0);
-        usleep_range(2000, 2500);
-        gpiod_direction_output(hxt->gpiod_reset, 1);
+        ret = hx_touch_reset(hxt);
         mutex_unlock(&hxt->mutex);
-        return 0;
+        return ret;
     case HXT_IOC_READY:
         if(hxt->ready)
             return -EINVAL;
@@ -530,16 +595,22 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
         hx_touch_read_all_reports(hxt);
         mutex_unlock(&hxt->mutex);
         return 0;
-    case HXT_IOC_SETUP_IRQ:
-        if(hxt->ready)
+    case HXT_IOC_SETUP_IRQ: {
+        guard(mutex)(&hxt->mutex);
+        if (READ_ONCE(hxt->removed))
+            return -ENODEV;
+        if (hxt->ready)
             return -EINVAL;
         reinit_completion(&hxt->irq_done);
         return 0;
+    }
     case HXT_IOC_WAIT_IRQ:
         if(hxt->ready)
             return -EINVAL;
         timeout = msecs_to_jiffies(arg);
         timeout = wait_for_completion_timeout(&hxt->irq_done, timeout);
+        if (READ_ONCE(hxt->removed))
+            return -ENODEV;
         return timeout ? 0 : -EAGAIN;
     case HXT_IOC_METRICS:
         mutex_lock(&hxt->mutex);
@@ -573,6 +644,486 @@ static const struct file_operations hx_touch_misc_dev_fops = {
     .write = hx_touch_misc_dev_write,
     .unlocked_ioctl = hx_touch_misc_dev_ioctl,
 };
+
+/*
+ * N1 bring-up adapted from rzxvx's z2-boot (Project Cascadia, GPL-2.0),
+ * which follows the AppleMultitouchN1SPI trace from iOS 8.4.1 on P105.
+ * Load the preconstructed HBPP packet and the optional per-panel MtCl,
+ * calibrate and start the firmware, then hand ATTN to the report reader.
+ */
+static int hx_touch_decode_mtprops(const struct firmware *fw, u8 **packet)
+{
+	static const char key[] = "<key>Constructed Firmware</key>";
+	static const char data[] = "<data>";
+	const char *p = (const char *)fw->data, *end = p + fw->size;
+	const char *close;
+	char *encoded;
+	u8 *decoded;
+	int len = 0;
+
+	if (fw->size > SZ_128K)
+		return -EFBIG;
+
+	p = strnstr(p, key, fw->size);
+	if (!p)
+		return -EINVAL;
+	p += sizeof(key) - 1;
+	while (p < end && isspace(*p))
+		p++;
+	if (end - p < sizeof(data) - 1 || memcmp(p, data, sizeof(data) - 1))
+		return -EINVAL;
+	p += sizeof(data) - 1;
+	close = strnstr(p, "</data>", end - p);
+	if (!close || close == p)
+		return -EINVAL;
+
+	encoded = kvmalloc(close - p, GFP_KERNEL);
+	if (!encoded)
+		return -ENOMEM;
+	decoded = kvmalloc(close - p, GFP_KERNEL);
+	if (!decoded) {
+		kvfree(encoded);
+		return -ENOMEM;
+	}
+	for (; p < close; p++)
+		if (!isspace(*p))
+			encoded[len++] = *p;
+	len = base64_decode(encoded, len, decoded);
+	kvfree(encoded);
+	if (len < 16 || memcmp(decoded, "\x18\xe1\x30\x01", 4)) {
+		kvfree(decoded);
+		return -EINVAL;
+	}
+
+	*packet = decoded;
+	return len;
+}
+
+/* HBPP puts the low halfword first, and bytes within each halfword MSB first. */
+static void hx_touch_hbpp_put32(u8 *p, u32 val)
+{
+	put_unaligned_be16(val, p);
+	put_unaligned_be16(val >> 16, p + 2);
+}
+
+static int hx_touch_boot_cmd(struct hx_touch_data *hxt, const u8 *cmd, size_t len)
+{
+	memcpy(hxt->tx_data, cmd, len);
+	return hx_touch_xfer(hxt, hxt->tx_data, hxt->rx_data, len);
+}
+
+static void hx_touch_wait_attn(struct hx_touch_data *hxt, unsigned int ms)
+{
+	/* The reply is valid even if its ATTN edge was missed. */
+	if (!wait_for_completion_timeout(&hxt->irq_done, msecs_to_jiffies(ms)))
+		dev_dbg(&hxt->spi->dev, "no boot ATTN within %u ms\n", ms);
+}
+
+static int hx_touch_hbpp_ack(struct hx_touch_data *hxt)
+{
+	const u8 cmd[] = { 0x1a, 0xa1 };
+	int ret;
+
+	ret = hx_touch_boot_cmd(hxt, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+
+	return get_unaligned_be16(hxt->rx_data);
+}
+
+static int hx_touch_hbpp_upload(struct hx_touch_data *hxt, const u8 *packet,
+			       size_t len)
+{
+	size_t chunk;
+	int ret, cs_ret;
+
+	reinit_completion(&hxt->irq_done);
+
+	/* Match z2-boot: keep GPIO CS asserted across the entire packet. */
+	ret = gpiod_direction_output(hxt->gpiod_cs, 0);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+	while (len) {
+		chunk = min_t(size_t, len, MAX_DATA_CHUNK);
+		memcpy(hxt->tx_data, packet, chunk);
+		ret = spi_write(hxt->spi, hxt->tx_data, chunk);
+		if (ret)
+			break;
+		packet += chunk;
+		len -= chunk;
+	}
+	cs_ret = gpiod_direction_output(hxt->gpiod_cs, 1);
+	usleep_range(1000, 1200);
+	if (ret || cs_ret)
+		return ret ?: cs_ret;
+
+	hx_touch_wait_attn(hxt, 200);
+	ret = hx_touch_hbpp_ack(hxt);
+	if (ret >= 0 && ret != HXT_HBPP_DATA_ACK) {
+		dev_err(&hxt->spi->dev, "firmware DATA ack 0x%04x\n", ret);
+		return -EIO;
+	}
+	return ret < 0 ? ret : 0;
+}
+
+static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt,
+				 const struct firmware *cal)
+{
+	const u8 ack[] = { 0x1a, 0xa1 };
+	u8 *pkt = hxt->tx_data;
+	size_t off = 0, len, padded, i;
+	u32 sum;
+	int try, ret;
+
+	while (off < cal->size) {
+		len = min_t(size_t, cal->size - off, HXT_HBPP_CAL_CHUNK);
+		padded = ALIGN(len, 4);
+		put_unaligned_be32(0x18e13001, pkt);
+		put_unaligned_be16(padded / 4, pkt + 4);
+		hx_touch_hbpp_put32(pkt + 6, hxt->cal_addr + off);
+		put_unaligned_be16(hx_touch_sum16(pkt + 4, 6), pkt + 10);
+
+		sum = 0;
+		for (i = 0; i < padded; i += 2) {
+			u8 lo = i < len ? cal->data[off + i] : 0;
+			u8 hi = i + 1 < len ? cal->data[off + i + 1] : 0;
+
+			pkt[12 + i] = hi;
+			pkt[13 + i] = lo;
+			sum += hi + lo;
+		}
+		hx_touch_hbpp_put32(pkt + 12 + padded, sum);
+		/* Keep the DATA packet in tx_data in case of retry. */
+		memcpy(pkt + padded + 16, ack, sizeof(ack));
+
+		for (try = 0; try < 5; try++) {
+			reinit_completion(&hxt->irq_done);
+			ret = hx_touch_xfer(hxt, pkt, hxt->rx_data, padded + 16);
+			if (ret)
+				return ret;
+			hx_touch_wait_attn(hxt, 200);
+			ret = hx_touch_xfer(hxt, pkt + padded + 16, hxt->rx_data,
+					    sizeof(ack));
+			if (ret)
+				return ret;
+			ret = get_unaligned_be16(hxt->rx_data);
+			if (ret == HXT_HBPP_DATA_ACK)
+				break;
+		}
+		if (ret != HXT_HBPP_DATA_ACK) {
+			dev_err(&hxt->spi->dev, "calibration DATA ack 0x%04x at offset %zu\n",
+				ret, off);
+			return -EIO;
+		}
+		off += len;
+	}
+	return 0;
+}
+
+static int hx_touch_hbpp_read(struct hx_touch_data *hxt, u32 addr, u32 *val)
+{
+	u8 cmd[8] = { 0x1c, 0x73 };
+	const u8 ack[] = { 0x1a, 0xa1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1 };
+	int ret;
+
+	hx_touch_hbpp_put32(cmd + 2, addr);
+	put_unaligned_be16(hx_touch_sum16(cmd + 2, 4), cmd + 6);
+	reinit_completion(&hxt->irq_done);
+	ret = hx_touch_boot_cmd(hxt, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	hx_touch_wait_attn(hxt, 20);
+	ret = hx_touch_boot_cmd(hxt, ack, sizeof(ack));
+	if (ret)
+		return ret;
+
+	*val = (u32)get_unaligned_be16(hxt->rx_data + 4) << 16 |
+	       get_unaligned_be16(hxt->rx_data + 2);
+	dev_dbg(&hxt->spi->dev, "HBPP read 0x%08x: 0x%08x\n", addr, *val);
+	return 0;
+}
+
+static int hx_touch_hbpp_write(struct hx_touch_data *hxt, u32 addr, u32 val)
+{
+	u8 cmd[16] = { 0x1e, 0x33 };
+	int ret;
+
+	hx_touch_hbpp_put32(cmd + 2, addr);
+	hx_touch_hbpp_put32(cmd + 6, U32_MAX);
+	hx_touch_hbpp_put32(cmd + 10, val);
+	put_unaligned_be16(hx_touch_sum16(cmd + 2, 12), cmd + 14);
+	reinit_completion(&hxt->irq_done);
+	ret = hx_touch_boot_cmd(hxt, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	hx_touch_wait_attn(hxt, 20);
+	ret = hx_touch_hbpp_ack(hxt);
+	if (ret >= 0 && ret != HXT_HBPP_WRITE_ACK) {
+		dev_err(&hxt->spi->dev, "HBPP write 0x%08x ack 0x%04x\n", addr, ret);
+		return -EIO;
+	}
+	return ret < 0 ? ret : 0;
+}
+
+static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
+{
+	const u8 calibrate[] = { 0x1f, 0x01 };
+	u32 version, apu_en;
+	int i, ret;
+	struct {
+		u32 addr, value;
+	} regs[] = {
+		{ 0x10003060, hxt->fll_mval },	/* FLL M value */
+		{ 0x1000305c, 0x20 },		/* reference clock divider */
+		{ 0x10003058, 6 },
+		{ 0x10003000, 3 },		/* constant calibration */
+		{ 0x10003518, 1 },		/* clk32 enable */
+	};
+
+	ret = hx_touch_hbpp_read(hxt, 0x10008ffc, &version);
+	if (ret)
+		return ret;
+	if (version == 0x434d11a0)
+		regs[3].value = 2;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = hx_touch_hbpp_write(hxt, regs[i].addr, regs[i].value);
+		if (ret)
+			return ret;
+	}
+	ret = hx_touch_hbpp_read(hxt, 0x10003800, &apu_en); /* SPI_APU_EN */
+	if (ret)
+		return ret;
+
+	reinit_completion(&hxt->irq_done);
+	ret = hx_touch_boot_cmd(hxt, calibrate, sizeof(calibrate));
+	if (ret)
+		return ret;
+	msleep(65);
+	hx_touch_wait_attn(hxt, 100);
+	ret = hx_touch_hbpp_ack(hxt);
+	if (ret < 0)
+		return ret;
+	dev_dbg(&hxt->spi->dev, "calibration ack 0x%04x\n", ret);
+	return 0;
+}
+
+static int hx_touch_n1_execute(struct hx_touch_data *hxt)
+{
+	u8 cmd[12] = { 0x1d, 0x53 };
+	int ret;
+
+	hx_touch_hbpp_put32(cmd + 2, hxt->execute_addr);
+	hx_touch_hbpp_put32(cmd + 6, 1);
+	put_unaligned_be16(hx_touch_sum16(cmd + 2, 8), cmd + 10);
+	reinit_completion(&hxt->irq_done);
+	ret = hx_touch_boot_cmd(hxt, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	msleep(40);
+	hx_touch_wait_attn(hxt, 200);
+	return 0;
+}
+
+static int hx_touch_n1_get_report(struct hx_touch_data *hxt, u8 opcode,
+				  u8 id, u8 len)
+{
+	u8 cmd[21] = { opcode, id, 0, len };
+	unsigned int size = opcode == 0xe7 ? len + 5 : 16;
+	u16 sum = opcode + id + len;
+	int ret;
+
+	put_unaligned_le16(sum, cmd + 14);
+	ret = hx_touch_boot_cmd(hxt, cmd, 16);
+	if (ret)
+		return ret;
+
+	/* The stage byte is not part of the checksum. */
+	cmd[2] = 1;
+	cmd[14] = cmd[15] = 0;
+	put_unaligned_le16(sum, cmd + size - 2);
+	return hx_touch_boot_cmd(hxt, cmd, size);
+}
+
+static int hx_touch_n1_set_report(struct hx_touch_data *hxt, u8 id,
+				  const u8 *data, u8 len)
+{
+	u8 cmd[16] = { 0xe4, id, len };
+	const u8 status[16] = { [0] = 0xe1, [14] = 0xe1 };
+	int ret;
+
+	memcpy(cmd + 3, data, len);
+	put_unaligned_le16(hx_touch_sum16(cmd, 14), cmd + 14);
+	ret = hx_touch_boot_cmd(hxt, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	return hx_touch_boot_cmd(hxt, status, sizeof(status));
+}
+
+static void hx_touch_n1_get_bounds(struct hx_touch_data *hxt)
+{
+	const u8 *r = hxt->rx_data;
+	int left, top, right, bottom, width, height;
+
+	if (r[0] != 0xe7 || r[1] != 0xd9 || r[2])
+		return;
+
+	width = get_unaligned_le16(r + 3);
+	height = get_unaligned_le16(r + 7);
+	left = (s16)get_unaligned_le16(r + 11);
+	top = (s16)get_unaligned_le16(r + 13);
+	right = (s16)get_unaligned_le16(r + 15);
+	bottom = (s16)get_unaligned_le16(r + 17);
+	if (width <= 0 || height <= 0)
+		return;
+	if (right <= left || bottom <= top || left <= -width / 4 ||
+	    right >= width + width / 4 || top <= -height / 4 ||
+	    bottom >= height + height / 4) {
+		left = top = 0;
+		right = width;
+		bottom = height;
+	}
+	hxt->metrics = (struct hxt_metrics) { left, right, top, bottom };
+}
+
+static int hx_touch_n1_start_scan(struct hx_touch_data *hxt)
+{
+	const u8 wake[16] = { [0] = 0xee, [14] = 0xee };
+	const u8 info[16] = { [0] = 0xe2, [14] = 0xe2 };
+	const u8 af = 0;
+	static const u8 reports[][3] = {
+		{ 0xe6, 0xd1, 1 }, { 0xe7, 0xd3, 12 }, { 0xe6, 0xd0, 8 },
+		{ 0xe6, 0xa1, 6 }, { 0xe7, 0xd9, 16 },
+	};
+	int i, ret;
+
+	ret = hx_touch_boot_cmd(hxt, wake, sizeof(wake));
+	if (ret)
+		return ret;
+	usleep_range(2000, 2500);
+	for (i = 0; i < 2; i++) {
+		ret = hx_touch_boot_cmd(hxt, info, sizeof(info));
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(reports); i++) {
+		ret = hx_touch_n1_get_report(hxt, reports[i][0], reports[i][1],
+					     reports[i][2]);
+		if (ret)
+			return ret;
+	}
+	hx_touch_n1_get_bounds(hxt);
+	for (i = 0; i < 2; i++) {
+		ret = hx_touch_n1_set_report(hxt, 0xbf, hxt->scan_start,
+					     sizeof(hxt->scan_start));
+		if (ret)
+			return ret;
+		ret = hx_touch_n1_set_report(hxt, 0xaf, &af, sizeof(af));
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
+			    size_t len, const struct firmware *cal)
+{
+	const u8 hbpp_check[] = {
+		0x1a, 0xa1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
+		0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
+	};
+	int ret;
+
+	/* Reset, drive SCLK idle with CS deasserted, then reset again. */
+	ret = hx_touch_reset(hxt);
+	if (ret)
+		return ret;
+	memset(hxt->tx_data, 0, 4);
+	ret = spi_write(hxt->spi, hxt->tx_data, 4);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+
+	reinit_completion(&hxt->irq_done);
+	ret = hx_touch_reset(hxt);
+	if (ret)
+		return ret;
+	hx_touch_wait_attn(hxt, 500);
+	ret = hx_touch_boot_cmd(hxt, hbpp_check, sizeof(hbpp_check));
+	if (ret)
+		return ret;
+	dev_dbg(&hxt->spi->dev, "HBPP check: %16ph\n", hxt->rx_data);
+	ret = hx_touch_hbpp_upload(hxt, packet, len);
+	if (ret)
+		return ret;
+	/* P105 has no prox-calibration in its ADT. */
+	if (cal) {
+		ret = hx_touch_hbpp_cal_data(hxt, cal);
+		if (ret)
+			return ret;
+	}
+	ret = hx_touch_n1_calibrate(hxt);
+	if (ret)
+		return ret;
+	ret = hx_touch_n1_execute(hxt);
+	if (ret)
+		return ret;
+	return hx_touch_n1_start_scan(hxt);
+}
+
+static void hx_touch_boot_work(struct work_struct *work)
+{
+	struct hx_touch_data *hxt = container_of(work, struct hx_touch_data, boot_work);
+	struct device *dev = &hxt->spi->dev;
+	const struct firmware *fw, *cal = NULL;
+	u8 *packet;
+	int len, ret;
+
+	ret = request_firmware(&fw, hxt->firmware_name, dev);
+	if (ret)
+		return;
+	len = hx_touch_decode_mtprops(fw, &packet);
+	release_firmware(fw);
+	if (len < 0) {
+		dev_err(dev, "invalid %s: %pe\n", hxt->firmware_name, ERR_PTR(len));
+		return;
+	}
+
+	ret = firmware_request_nowarn(&cal, HXT_CALIBRATION_FW, dev);
+	if (ret && ret != -ENOENT)
+		goto free_packet;
+	/* The N1 calibration area ends at the proximity slot, 0x600 later. */
+	if (cal && (!cal->size || cal->size > 0x600)) {
+		ret = -EINVAL;
+		dev_err(dev, "invalid %s size: %zu\n", HXT_CALIBRATION_FW, cal->size);
+		goto release_cal;
+	}
+	if (!cal)
+		dev_warn(dev, "no %s; starting without panel calibration\n",
+			 HXT_CALIBRATION_FW);
+
+	ret = hx_touch_power_on(hxt);
+	if (ret)
+		goto release_cal;
+	ret = hx_touch_n1_boot(hxt, packet, len, cal);
+	if (ret) {
+		hx_touch_power_off(hxt);
+		goto release_cal;
+	}
+
+	mutex_lock(&hxt->mutex);
+	hxt->ready = 1;
+	hx_touch_read_all_reports(hxt);
+	mutex_unlock(&hxt->mutex);
+	dev_info(dev, "touch controller ready\n");
+
+release_cal:
+	release_firmware(cal);
+free_packet:
+	kvfree(packet);
+	if (ret)
+		dev_err(dev, "touch controller boot failed: %pe\n", ERR_PTR(ret));
+}
 
 static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
 {
@@ -623,37 +1174,47 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if(ret)
         return ret;
 
-    hxt = devm_kzalloc(&spi->dev, sizeof(*hxt), GFP_KERNEL);
+    hxt = kzalloc(sizeof(*hxt), GFP_KERNEL);
     if(!hxt)
         return -ENOMEM;
 
+    kref_init(&hxt->ref);
+    ret = devm_add_action_or_reset(&spi->dev, hx_touch_put, hxt);
+    if (ret)
+        return ret;
+
     mutex_init(&hxt->mutex);
+    init_rwsem(&hxt->misc_sem);
     init_completion(&hxt->irq_done);
 
     hxt->spi = spi;
     spi_set_drvdata(spi, hxt);
 
-    hxt->regu_hv = devm_regulator_get(&spi->dev, "hv");
-    if(IS_ERR(hxt->regu_hv)) {
-        if(PTR_ERR(hxt->regu_hv) == -EPROBE_DEFER)
-            return PTR_ERR(hxt->regu_hv);
-        dev_warn(&spi->dev, "touch panel may not function, missing 'hv-supply': %ld.", PTR_ERR(hxt->regu_hv));
-        hxt->regu_hv = NULL;
+    if (device_get_match_data(&spi->dev)) {
+        struct device_node *np = spi->dev.of_node;
+
+        if (of_property_read_string(np, "firmware-name", &hxt->firmware_name) ||
+            of_property_read_u32(np, "apple,firmware-execute-address", &hxt->execute_addr) ||
+            of_property_read_u32(np, "apple,calibration-address", &hxt->cal_addr) ||
+            of_property_read_u32(np, "apple,fll-mval", &hxt->fll_mval) ||
+            of_property_read_u8_array(np, "apple,scan-start-report", hxt->scan_start,
+                                      sizeof(hxt->scan_start)))
+            return dev_err_probe(&spi->dev, -EINVAL, "missing N1 boot parameters\n");
     }
+
+    hxt->regu_hv = devm_regulator_get(&spi->dev, "hv");
+    if (IS_ERR(hxt->regu_hv))
+        return dev_err_probe(&spi->dev, PTR_ERR(hxt->regu_hv), "failed to get hv supply\n");
 
     hxt->regu_core = devm_regulator_get(&spi->dev, "core");
-    if(IS_ERR(hxt->regu_core)) {
-        if(PTR_ERR(hxt->regu_core) == -EPROBE_DEFER)
-            return PTR_ERR(hxt->regu_core);
-        dev_warn(&spi->dev, "touch panel may not function, missing 'core-supply': %ld.", PTR_ERR(hxt->regu_core));
-        hxt->regu_core = NULL;
-    }
+    if (IS_ERR(hxt->regu_core))
+        return dev_err_probe(&spi->dev, PTR_ERR(hxt->regu_core), "failed to get core supply\n");
 
-    hxt->regu_pmuclk = devm_regulator_get(&spi->dev, "pmuclk");
-    if(IS_ERR(hxt->regu_pmuclk)) {
-        if(PTR_ERR(hxt->regu_pmuclk) == -EPROBE_DEFER)
-            return PTR_ERR(hxt->regu_pmuclk);
-        dev_warn(&spi->dev, "no 'pmuclk-supply' (ADT clock_enable-pmu): %ld.", PTR_ERR(hxt->regu_pmuclk));
+    hxt->regu_pmuclk = devm_regulator_get_optional(&spi->dev, "pmuclk");
+    if (IS_ERR(hxt->regu_pmuclk)) {
+        ret = PTR_ERR(hxt->regu_pmuclk);
+        if (ret != -ENODEV)
+            return dev_err_probe(&spi->dev, ret, "failed to get pmuclk supply\n");
         hxt->regu_pmuclk = NULL;
     }
 
@@ -710,10 +1271,17 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if(ret)
         return ret;
 
-    ret = devm_request_threaded_irq(&spi->dev, hxt->virq, NULL, hx_touch_irq_handler, IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "apple-z2", hxt);
+    ret = devm_request_threaded_irq(&spi->dev, hxt->virq, NULL, hx_touch_irq_handler,
+                                    IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+                                    "apple-z2", hxt);
     if(ret)
         return ret;
-    disable_irq(hxt->virq);
+
+    if (hxt->firmware_name) {
+        INIT_WORK(&hxt->boot_work, hx_touch_boot_work);
+        schedule_work(&hxt->boot_work);
+        return 0;
+    }
 
     misc_dev = &hxt->misc_dev;
     misc_dev->minor = MISC_DYNAMIC_MINOR;
@@ -728,10 +1296,44 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     return 0;
 }
 
+static void hx_touch_spi_remove(struct spi_device *spi)
+{
+	struct hx_touch_data *hxt = spi_get_drvdata(spi);
+
+	if (hxt->firmware_name) {
+		cancel_work_sync(&hxt->boot_work);
+		if (hxt->powered)
+			hx_touch_power_off(hxt);
+		return;
+	}
+
+	misc_deregister(&hxt->misc_dev);
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->removed, true);
+	complete_all(&hxt->irq_done);
+	mutex_unlock(&hxt->mutex);
+
+	down_write(&hxt->misc_sem);
+	if (hxt->powered)
+		hx_touch_power_off(hxt);
+	up_write(&hxt->misc_sem);
+}
+
+static const bool hx_touch_n1 = true;
+
 static const struct of_device_id hx_touch_of_match[] = {
+    { .compatible = "apple,p105-z2-multitouch", .data = &hx_touch_n1 },
     { .compatible = "apple,z2-multitouch" },
     { },
 };
+MODULE_DEVICE_TABLE(of, hx_touch_of_match);
+
+static const struct spi_device_id hx_touch_spi_ids[] = {
+	{ "p105-z2-multitouch" },
+	{ "z2-multitouch" },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, hx_touch_spi_ids);
 
 static struct spi_driver hx_touch_spi_driver = {
     .driver = {
@@ -739,10 +1341,13 @@ static struct spi_driver hx_touch_spi_driver = {
         .of_match_table = of_match_ptr(hx_touch_of_match),
     },
     .probe = hx_touch_spi_probe,
+    .remove = hx_touch_spi_remove,
+    .id_table = hx_touch_spi_ids,
 };
 
 module_spi_driver(hx_touch_spi_driver);
 
 MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");
+MODULE_FIRMWARE("P105.mtprops");
 MODULE_LICENSE("GPL v2");
