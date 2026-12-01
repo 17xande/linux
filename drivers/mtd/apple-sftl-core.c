@@ -76,6 +76,8 @@ struct sftl_geometry {
 	u32 lpages;		/* logical pages including the hidden tail */
 	bool writer;		/* append, reclamation and checkpoints are modelled */
 	bool summary_sequences;	/* a summary may consume one sequence per chunk */
+	bool degrade_remnants;	/* a context block with an unknown base only blocks writes */
+	bool hidden_tail_type2;	/* iOS 9 writes the hidden tail as type 2, flag 1 */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -102,6 +104,7 @@ static const struct sftl_geometry sftl_16gb = {
 	.bootstrap = { 1063, 1062 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+	.degrade_remnants = true, .hidden_tail_type2 = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1067,11 +1070,15 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
  * reserved. Accept only older native records at their original page offsets,
  * with whole-lane erasure or an erased tail on each surviving lane.
  */
-static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 selected)
+static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta);
+
+static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 selected,
+				      u64 checkpoint)
 {
 	u32 streams = hweight16(sftl->lanes[block]), pos, j;
 	u16 ended = 0;
 	u64 base = 0;
+	bool reused, other;
 
 	if (!streams)
 		return -EBADMSG;
@@ -1100,8 +1107,44 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 		if (!pos && (!get_unaligned_le32(sftl->page) ||
 		    get_unaligned_le32(sftl->page) > SFTL_MAX_CONTEXTS ||
 		    get_unaligned_le32(sftl->page + 4) != block ||
-		    get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4) != sftl->geo->subblocks))
-			return -EBADMSG;
+		    get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4) != sftl->geo->subblocks)) {
+			if (!sftl->geo->degrade_remnants)
+				return -EBADMSG;
+			/* A block that holds journal data newer than the checkpoint
+			 * was erased and reused after it: the role table is older
+			 * than the journal, and replay already owns the block. Any
+			 * other page that is not older than the selected generation,
+			 * a newer context above all, could hold a save this loader
+			 * cannot see.
+			 */
+			reused = other = false;
+			for (j = 0; j < 4; j++) {
+				const u8 *meta = sftl->oob + SFTL_META * j;
+				u64 sequence = sftl_sequence(meta);
+
+				if (sftl_erased(meta, SFTL_META))
+					continue;
+				if ((meta[0] == 1 || meta[0] == 2) && sequence > checkpoint &&
+				    sftl_journal_meta(sftl, meta)) {
+					reused = true;
+					continue;
+				}
+				if (sequence >= selected)
+					return -EBADMSG;
+				other = true;
+			}
+			if (reused && other)
+				return -EBADMSG;
+			if (reused)
+				return 0;
+			/* A 16 GB unit that ran iOS 9.3.5 can keep a context block
+			 * of an earlier format, that the selected checkpoint does
+			 * not use. Reads need nothing from it, but nothing proves
+			 * that it is safe to reuse or erase.
+			 */
+			sftl->context_degraded = true;
+			return 0;
+		}
 		for (j = 0; j < 4; j++) {
 			const u8 *meta = sftl->oob + SFTL_META * j;
 			u32 offset = 4 * pos + j;
@@ -1267,7 +1310,8 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				sftl->context_degraded = true;
 				continue;
 			}
-			ret = sftl_check_context_remnant(sftl, block, selected);
+			ret = sftl_check_context_remnant(sftl, block, selected,
+							 records.items[end - 1].stamp & SFTL_SEQUENCE);
 			if (ret)
 				goto out;
 		}
@@ -1356,6 +1400,15 @@ static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta)
 	if (meta[0] == 1 && meta[1] == 1 && sequence <= sftl->checkpoint_sequence &&
 	    get_unaligned_le32(meta + 8) < sftl->geo->disk_pages)
 		return get_unaligned_le32(meta + 12) <= sequence >> 16;
+
+	/* iOS 9 writes its hidden tail pages (past the exported disk) as type 2
+	 * with flag 1, seen on a 16 GB P105 after a large write. They map nothing
+	 * the disk shows; replay maps them out of sight like any hidden page.
+	 */
+	if (sftl->geo->hidden_tail_type2 && meta[0] == 2 && meta[1] == 1 &&
+	    get_unaligned_le32(meta + 8) >= sftl->geo->disk_pages &&
+	    get_unaligned_le32(meta + 8) < sftl->geo->lpages)
+		return sftl_user_epoch_valid(sftl, meta, sequence);
 
 	return sftl_erased(meta, SFTL_META) ||
 		((meta[0] == 1 || meta[0] == 2) &&
@@ -1530,8 +1583,12 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	}
 	/* 12H321 summaries can count their own chunks after the last run. The
 	 * sequences belong to the summary and to no record of another block.
+	 * Media whose context is native (13G36, iOS 9) does not: there the
+	 * next block's first page carries those sequences, as a 16 GB P105
+	 * on iOS 9.3.5 shows, so the summary takes none of them.
 	 */
-	if (sftl->geo->summary_sequences && span == relative_end + chunks) {
+	if (sftl->geo->summary_sequences && !sftl->native_context &&
+	    span == relative_end + chunks) {
 		u32 address = block * sftl_stride(sftl) + pages * 4 - chunks, k;
 
 		for (k = 0; k < chunks; k++) {

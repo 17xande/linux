@@ -1410,6 +1410,44 @@ static void sftl_test_torn_page_not_last(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
+/* iOS 9's hidden-tail records (type 2, flag 1) are accepted on the 16 GB
+ * layout only. On 64 GB they are a torn page, tolerated as the last
+ * programmed page of an open block and refused before another page.
+ */
+static void sftl_test_hidden_tail_is_torn_on_64gb(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct sftl_test_page *page = kunit_kzalloc(test, sizeof(*page), GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	memset(data, 'n', 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	for (i = 1; i < 3; i++) {
+		memset(page->data, 'h', sizeof(page->data));
+		for (j = 0; j < 4; j++)
+			sftl_test_meta(page->oob + j * APPLE_SFTL_META, 2, 1,
+				       TEST_APPEND_FIRST + 4 * i + j, 15625000 + 4 * i + j);
+		KUNIT_ASSERT_EQ(test, sftl_test_program_page(f, 0, 0, 5, i, page->data,
+							     page->oob), 0);
+		if (i == 1) {
+			/* Alone and last, it is a torn page the load survives. */
+			KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+			apple_sftl_free(sftl);
+			sftl = NULL;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+}
+
 static void sftl_test_append_scans_entire_candidate(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -3402,13 +3440,15 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define T16_UNMAPPED		0x7fffffU
 #define T16_CONTEXT		1U
 #define T16_CONTEXT_BASE	1000000ULL
-#define T16_RECORDS		56U	/* 24 fixed, 32 range records */
 #define T16_OLD			2U	/* closed before the checkpoint */
 #define T16_OLD_BASE		100ULL
 #define T16_NEW			5U	/* closed after it, lane 2 retired */
 #define T16_NEW_LBA		2000U
 #define T16_NEW_RUN		10U
 #define T16_SUMMARY		4U
+#define T16_NEXT		6U	/* first page follows the new block's summary */
+#define T16_NEXT_LBA		3000U
+#define T16_REMNANT		7U	/* a context block of an older format */
 
 struct t16_fixture {
 	struct apple_ppn provider;
@@ -3417,7 +3457,28 @@ struct t16_fixture {
 	u16 range_records;	/* range records in the context */
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
+	bool legacy;		/* a one-record base: a 12H321 context, not native */
+	bool next_block;	/* the next block's first page carries the summary's sequences */
+	bool remnant;		/* a context block the checkpoint does not use */
+	u64 remnant_sequence;	/* of the remnant's first page; 50 when zero */
+	bool remnant_reused;	/* erased and rewritten with the journal's next records */
+	bool remnant_mixed;	/* ... but its last record is an old one */
+	bool remnant_context;	/* its second chunk is a context record newer than the checkpoint */
+	u32 hidden_key;		/* two pages of type 2, flag 1 records, then data, after the new block */
+	u32 hidden_epoch_skew;	/* added to the hidden records' user epoch */
+	bool hidden_last;	/* only one such page, every record with hidden_key */
 };
+
+/* Fixed records before the ranges: the native base, statistics and tables. */
+static u32 t16_fixed(const struct t16_fixture *f)
+{
+	return f->legacy ? 1 : 24;
+}
+
+static u32 t16_records(const struct t16_fixture *f)
+{
+	return t16_fixed(f) + f->range_records;
+}
 
 static unsigned int t16_lanes(u32 block)
 {
@@ -3491,7 +3552,10 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 	u8 subtype = 4;
 
 	memset(payload, 0, 4096);
-	for (i = 0; i < ARRAY_SIZE(groups); first += groups[i++].records) {
+	/* A 12H321 context has a one-record base, then only range records. */
+	if (f->legacy)
+		subtype = index ? 4 : 1;
+	for (i = 0; !f->legacy && i < ARRAY_SIZE(groups); first += groups[i++].records) {
 		if (index >= first + groups[i].records)
 			continue;
 		subtype = groups[i].subtype;
@@ -3506,18 +3570,20 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 	if (index == 0) {
 		put_unaligned_le32(1, payload);
 		put_unaligned_le32(T16_CONTEXT, payload + 4);
-	} else if (index == 3) {
+	} else if (index == 3 && !f->legacy) {
 		put_unaligned_le32(T16_SUBBLOCKS, payload + 4096 - 4);
 	} else if (subtype == 3) {
 		for (i = 0; i < entries; i++) {
 			u32 block = start + i;
 
-			payload[8 * i] = block == T16_CONTEXT ? 7 : block == T16_OLD ? 3 :
+			payload[8 * i] = block == T16_CONTEXT ||
+					 (block == T16_REMNANT && f->remnant) ? 7 :
+					 block == T16_OLD ? 3 :
 					 block == 0 ? 8 : 9;
 			if (block == T16_OLD)
 				put_unaligned_le16(1024, payload + 8 * i + 2);
 		}
-	} else if (subtype == 4 && index == 24) {
+	} else if (subtype == 4 && index == t16_fixed(f)) {
 		/* LBAs 0..1023 live in the old block; the rest is unmapped. */
 		put_unaligned_le32(0, payload);
 		put_unaligned_le32(0xfffffff0, payload + 4);
@@ -3536,6 +3602,12 @@ static u32 t16_new_slots(void)
 	return 3 * T16_PAGES * 4 - T16_SUMMARY;
 }
 
+/* The highest sequence the new block, its summary and the next block reach. */
+static u64 t16_last(const struct t16_fixture *f)
+{
+	return T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + T16_SUMMARY - 1;
+}
+
 /* Address slot -> contents of the old, new and context blocks. */
 static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8 *meta)
 {
@@ -3544,7 +3616,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	memset(payload, 0xff, 4096);
 	memset(meta, 0xff, 16);
 	if (block == T16_CONTEXT) {
-		if (slot < 24 + f->range_records)
+		if (slot < t16_records(f))
 			t16_context_record(f, slot, payload, meta);
 		return;
 	}
@@ -3569,7 +3641,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		return;
 	}
 	if (block == T16_NEW && f->new_block) {
-		u64 base = T16_CONTEXT_BASE + 24 + f->range_records;
+		u64 base = T16_CONTEXT_BASE + t16_records(f);
 
 		if (slot >= t16_new_slots()) {
 			u32 index = slot - t16_new_slots();
@@ -3600,6 +3672,55 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 			memset(payload, 0, 4096);
 			t16_meta(meta, 1, 0, base + slot, 0xffff0000, (base + slot) >> 16);
 		}
+		return;
+	}
+	if (block == T16_REMNANT && f->remnant && f->remnant_reused && slot < 4 &&
+	    !(f->remnant_mixed && slot == 3)) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, 'x', 4096);
+		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
+		t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot, sequence >> 16);
+		return;
+	}
+	if (block == T16_REMNANT && f->remnant && f->remnant_context && slot == 1) {
+		t16_meta(meta, 0x1f, 2, T16_CONTEXT_BASE + 1000, 0, U32_MAX);
+		memset(payload, 0, 4096);
+		return;
+	}
+	if (block == T16_REMNANT && f->remnant && (!slot || (f->remnant_reused && slot == 3))) {
+		/* Left by an earlier format: not a context record, no base. */
+		t16_meta(meta, 1, 0, f->remnant_sequence ?: 50, 5, 0);
+		memset(payload, 'r', 4096);
+		return;
+	}
+	if (block == T16_NEXT && f->hidden_last && slot < 4) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, 'h', 4096);
+		t16_meta(meta, 2, 1, sequence, f->hidden_key, sequence >> 16);
+		return;
+	}
+	if (block == T16_NEXT && f->hidden_key && !f->hidden_last && slot < 12) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, slot < 8 ? 'h' : 'x', 4096);
+		if (slot < 8) {
+			put_unaligned_le32(f->hidden_key + slot, payload);
+			t16_meta(meta, 2, 1, sequence, f->hidden_key + slot,
+				 (sequence >> 16) + f->hidden_epoch_skew);
+		} else {
+			put_unaligned_le32(T16_NEXT_LBA + slot - 8, payload);
+			t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot - 8, sequence >> 16);
+		}
+		return;
+	}
+	if (block == T16_NEXT && f->next_block && slot < T16_SUMMARY) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, 'x', 4096);
+		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
+		t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot, sequence >> 16);
 	}
 }
 
@@ -3675,14 +3796,15 @@ static void sftl_test_16gb_medium(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->legacy = true;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
 	KUNIT_EXPECT_TRUE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, info.disk_pages, T16_DISK);
 	KUNIT_EXPECT_EQ(test, info.logical_pages, T16_LPAGES);
-	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, T16_CONTEXT_BASE + T16_RECORDS - 1);
+	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, T16_CONTEXT_BASE + t16_records(f) - 1);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence,
-			T16_CONTEXT_BASE + T16_RECORDS + t16_new_slots() + T16_SUMMARY - 1);
+			t16_last(f));
 	t16_expect_page(test, sftl, 0, 'o', 0);
 	t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
@@ -3693,6 +3815,170 @@ static void sftl_test_16gb_medium(struct kunit *test)
 	memset(data, 'w', 4096);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, data, 1), -EROFS);
 	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+/* iOS 9.3.5 (13G36) media on a 16 GB unit has a native context. A closing
+ * summary that counts its own chunks takes none of those sequences: the next
+ * block's first page carries them. Taking them too duplicated each sequence
+ * and stopped journal replay. A 12H321 context still takes them.
+ */
+static void sftl_test_16gb_native_summary(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->next_block = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEXT_LBA, 'x', T16_NEXT_LBA);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 3, 'x', T16_NEXT_LBA + 3);
+	apple_sftl_free(sftl);
+
+	/* In a 12H321 context the summary takes those sequences itself. */
+	f->legacy = true;
+	f->next_block = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	apple_sftl_free(sftl);
+	/* Both together would count every sequence twice. */
+	f->next_block = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->next_block = false;
+	/* A native context without it ends at the last padded slot. */
+	f->legacy = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f) - T16_SUMMARY);
+	apple_sftl_free(sftl);
+}
+
+/* A block the checkpoint reserves as context but whose first page has no
+ * base header does not stop a 16 GB medium from loading: reads need only the
+ * checkpoint. Writes stay off, which the reader-only 16 GB layout does anyway.
+ * A block with a sequence at or past the checkpoint's is still refused.
+ */
+static void sftl_test_16gb_context_remnant(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->remnant = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+
+	/* A block newer than the selected checkpoint may hold a later save. */
+	f->remnant_sequence = T16_CONTEXT_BASE;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->remnant_sequence = T16_CONTEXT_BASE - 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* Newer context records are refused, wherever the block's head is. */
+	f->remnant_sequence = 0;
+	f->remnant_context = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+}
+
+/* iOS erases a former context block and writes data to it after the
+ * checkpoint: the role table is older than the journal. The block is not a
+ * remnant; replay maps its records and the medium loads. A page that also
+ * holds an old record is not that case and is refused.
+ */
+static void sftl_test_16gb_reused_context_block(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->remnant = true;
+	f->remnant_reused = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+
+	f->remnant_mixed = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+}
+
+/* iOS 9 writes the hidden tail, past the exported disk, as type 2 with
+ * flag 1. Several such pages before data in an open block are not torn
+ * pages: the hidden pages are mapped and the exported disk is unaffected.
+ * The same shape with a key inside the disk is still refused.
+ */
+static void sftl_test_16gb_hidden_tail(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->hidden_key = T16_LPAGES - 8;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.disk_pages, T16_DISK);
+	KUNIT_EXPECT_EQ(test, info.logical_pages, T16_LPAGES);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, T16_CONTEXT_BASE + t16_records(f) +
+			t16_new_slots() + 12 - 1);
+	for (i = 0; i < 8; i++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, T16_LPAGES - 8 + i, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), T16_LPAGES - 8 + i);
+		KUNIT_EXPECT_EQ(test, data[4], 'h');
+	}
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, T16_LPAGES, data), -EINVAL);
+	apple_sftl_free(sftl);
+
+	/* A key inside the disk is a torn page, and data follows it. */
+	f->hidden_key = T16_DISK - 4;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	/* So is a key just past the hidden tail: only the last record is. */
+	f->hidden_key = T16_LPAGES - 7;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	/* So is a hidden key whose user epoch is not valid yet. */
+	f->hidden_key = T16_LPAGES - 8;
+	f->hidden_epoch_skew = 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->hidden_epoch_skew = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* A key at the end of the hidden tail, in the last programmed page of
+	 * the open block, is a torn page that the load survives. Were it taken
+	 * for a hidden record, replay would refuse the key.
+	 */
+	f->hidden_last = true;
+	f->hidden_key = T16_LPAGES;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+	/* The last hidden key is accepted, and then reads back. */
+	f->hidden_key = T16_LPAGES - 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, T16_LPAGES - 1, data), 0);
+	KUNIT_EXPECT_EQ(test, data[4], 'h');
 	apple_sftl_free(sftl);
 }
 
@@ -3712,8 +3998,9 @@ static void sftl_test_16gb_second_bootstrap(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
-/* 12H321 range records come in multiples of 16; a summary span that counts
- * its own chunks is accounted only when exactly those chunks are missing.
+/* Native range records come in multiples of 16; a 12H321 summary span that
+ * counts its own chunks is accounted only when exactly those chunks are
+ * missing.
  */
 static void sftl_test_16gb_context_rules(struct kunit *test)
 {
@@ -3730,11 +4017,12 @@ static void sftl_test_16gb_context_rules(struct kunit *test)
 	KUNIT_EXPECT_LT(test, apple_sftl_load(&f->provider, &sftl), 0);
 	f->range_records = 32;
 	/* Without the summary's own span the sequence ends at the last pad. */
+	f->legacy = true;
 	f->summary_own_span = false;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence,
-			T16_CONTEXT_BASE + T16_RECORDS + t16_new_slots() - 1);
+			t16_last(f) - T16_SUMMARY);
 	apple_sftl_free(sftl);
 }
 
@@ -3776,6 +4064,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_torn_page_at_load),
 	KUNIT_CASE(sftl_test_checkpointed_open_copies),
 	KUNIT_CASE(sftl_test_torn_page_not_last),
+	KUNIT_CASE(sftl_test_hidden_tail_is_torn_on_64gb),
 	KUNIT_CASE(sftl_test_append_scans_entire_candidate),
 	KUNIT_CASE(sftl_test_append_reserves_vfl_members),
 	KUNIT_CASE(sftl_test_append_closes_at_sequence_limit),
@@ -3801,6 +4090,10 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_medium),
 	KUNIT_CASE(sftl_test_16gb_second_bootstrap),
 	KUNIT_CASE(sftl_test_16gb_context_rules),
+	KUNIT_CASE(sftl_test_16gb_native_summary),
+	KUNIT_CASE(sftl_test_16gb_context_remnant),
+	KUNIT_CASE(sftl_test_16gb_reused_context_block),
+	KUNIT_CASE(sftl_test_16gb_hidden_tail),
 	{}
 };
 
