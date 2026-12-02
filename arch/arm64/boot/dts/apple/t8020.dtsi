@@ -76,6 +76,8 @@
 		cpu_e0: cpu@0 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x0>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -88,6 +90,8 @@
 		cpu_e1: cpu@1 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x1>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -100,6 +104,8 @@
 		cpu_e2: cpu@2 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x2>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -112,6 +118,8 @@
 		cpu_e3: cpu@3 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x3>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -124,6 +132,8 @@
 		cpu_p0: cpu@10100 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10100>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&vortex_opp>;
@@ -136,6 +146,8 @@
 		cpu_p1: cpu@10101 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10101>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&vortex_opp>;
@@ -171,21 +183,25 @@
 		opp02 {
 			opp-hz = /bits/ 64 <792000000>;
 			opp-level = <2>;
+			opp-microvolt = <550000>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1056000000>;
 			opp-level = <3>;
+			opp-microvolt = <600000>;
 			clock-latency-ns = <105000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1308000000>;
 			opp-level = <4>;
+			opp-microvolt = <690625>;
 			clock-latency-ns = <115000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1572000000>;
 			opp-level = <5>;
+			opp-microvolt = <771875>;
 			clock-latency-ns = <125000>;
 		};
 	};
@@ -195,26 +211,31 @@
 		opp02 {
 			opp-hz = /bits/ 64 <744000000>;
 			opp-level = <2>;
+			opp-microvolt = <568750>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1176000000>;
 			opp-level = <3>;
+			opp-microvolt = <606250>;
 			clock-latency-ns = <110000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1704000000>;
 			opp-level = <4>;
+			opp-microvolt = <706250>;
 			clock-latency-ns = <110000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2136000000>;
 			opp-level = <5>;
+			opp-microvolt = <818750>;
 			clock-latency-ns = <125000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2376000000>;
 			opp-level = <6>;
+			opp-microvolt = <925000>;
 			clock-latency-ns = <130000>;
 		};
 	};
@@ -229,13 +250,28 @@
 	 * the next poll and P runs at full speed most of the time, so the
 	 * hysteresis is wider than that swing.
 	 */
+	/*
+	 * For the power_allocator governor (the CPU zones' policy where it is
+	 * chosen): sustainable-power in energy model units (1200 is about P at
+	 * 1704 MHz) and a switch-on trip at 25 C, which cuts the gains the
+	 * kernel derives from (85 C - switch-on) to a quarter. In 300 s with
+	 * all six cores busy, step_wise peaked at 98 C, power_allocator held P
+	 * at 1704 MHz and the die under 85 C (measured on an iPhone XS Max).
+	 */
 	thermal-zones {
 		pcpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
+			sustainable-power = <1200>;
 			thermal-sensors = <&tempsensor_acc 0>;
 
 			trips {
+				pcpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				pcpu_alert: pcpu-alert {
 					temperature = <85000>;
 					hysteresis = <10000>;
@@ -262,9 +298,16 @@
 		ecpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
+			sustainable-power = <1000>;
 			thermal-sensors = <&tempsensor_acce 0>;
 
 			trips {
+				ecpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				ecpu_alert: ecpu-alert {
 					temperature = <85000>;
 					hysteresis = <10000>;
@@ -700,6 +743,37 @@
 			};
 		};
 
+		/*
+		 * The AOP's two I2C masters, the same PA Semi block as the AP's.
+		 * The AOP firmware puts a DMA front end in front of them; on a board
+		 * whose AOP stays stopped, Linux drives the masters directly (iBoot
+		 * already muxes their pins). Their interrupts go to the AOP, so the
+		 * driver polls. i2cm0 carries the light and proximity sensors, i2cm1
+		 * the compass, barometer and bottom speaker amp. Never enable them
+		 * on a board that runs the AOP firmware, which owns them there. Not
+		 * named i2c@: m1n1 disables every i2c@ node missing from /arm-io,
+		 * and these live under the AOP in the ADT.
+		 */
+		aop_i2c0: aop-i2c@24a854000 {
+			compatible = "apple,t8020-i2c", "apple,i2c";
+			reg = <0x2 0x4a854000 0x0 0x1000>;
+			clocks = <&clkref>;
+			power-domains = <&ps_aop_i2cm0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		aop_i2c1: aop-i2c@24a858000 {
+			compatible = "apple,t8020-i2c", "apple,i2c";
+			reg = <0x2 0x4a858000 0x0 0x1000>;
+			clocks = <&clkref>;
+			power-domains = <&ps_aop_i2cm1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		/* The always-on processor's GPIOs, 52 pins. */
 		pinctrl_aop: pinctrl@24a820000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
@@ -769,6 +843,28 @@
 			reg = <0x2 0x3b200080 0x0 0x8>;
 			power-domains = <&ps_dwi>;
 			status = "disabled";
+		};
+
+		/*
+		 * The display pipe (ADT disp0, reg[0] 0x230000000 + 0x2f0000):
+		 * its register block read through the first view, written
+		 * through the mirror 0x200000 in. iBoot leaves every disp0
+		 * domain on; the driver holds them before it evicts simpledrm.
+		 * It takes over only boot formats it keeps as they are (the
+		 * iPad 8's 8-bit word); elsewhere simpledrm stays.
+		 * disp0_hilo is left out: it is a virtual alias of ppp (dr1408).
+		 */
+		disp0: display-pipe@230000000 {
+			compatible = "apple,t8020-display-pipe";
+			reg = <0x2 0x30000000 0x0 0x200000>,
+			      <0x2 0x30200000 0x0 0xf0000>;
+			reg-names = "read", "write";
+			power-domains = <&ps_disp0_busif>, <&ps_disp0_fe>,
+					<&ps_disp0_be>, <&ps_disp0_gp0>,
+					<&ps_disp0_gp1>, <&ps_disp0_ppp>,
+					<&ps_mipi_dsi>;
+			power-domain-names = "busif", "fe", "be", "gp0", "gp1",
+					     "ppp", "mipi";
 		};
 
 		/*
@@ -850,6 +946,42 @@
 		 * firmware from the kernelcache (AppleT8020PMPFirmware); the
 		 * boot loader leaves it stopped.
 		 */
+		/*
+		 * The GPU's coprocessor (ADT gfx-asc, iop,ascwrap-v2), the same on
+		 * every A12 board: its ASC with the mailbox at +0x8000, and the
+		 * sgx (RGX) and fender ranges, which only the firmware maps. iBoot
+		 * loads the GPU firmware when it is sent one, and only then does
+		 * m1n1 reserve its segments and enable these two, so a boot
+		 * without it is unchanged. The ADT lists the mailbox interrupts
+		 * as 348, 347, 350, 349. ps_gfx is the one PMGR domain; the ADT's
+		 * gates 208 to 210 are virtual devices under it.
+		 */
+		gfx_asc_mbox: mbox@206408000 {
+			compatible = "apple,t8020-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x06408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 347 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 348 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 349 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 350 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
+		gfx_asc: gpu@206400000 {
+			compatible = "apple,t8020-agx";
+			reg = <0x2 0x06400000 0x0 0x8000>,
+			      <0x2 0x04000000 0x0 0x20000>,
+			      <0x2 0x04d00000 0x0 0x20000>;
+			reg-names = "asc", "sgx", "fender";
+			mboxes = <&gfx_asc_mbox>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
 		dart_pmp: iommu@23b300000 {
 			compatible = "apple,t8020-dart", "apple,t8103-dart";
 			reg = <0x2 0x3b300000 0x0 0x4000>;
