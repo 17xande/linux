@@ -1687,6 +1687,19 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence)
 		dev_err(apple_dev(apple), "hang: job without an Apple fence\n");
 		return;
 	}
+	/*
+	 * Each engine's scheduler times out on its own, so two reports and two
+	 * resets can run at once: under submit_lock, and the chip's registers
+	 * only while the firmware runs. A reset already in progress may have
+	 * stopped the GPU and gated its domain, and a register read there does
+	 * not return.
+	 */
+	guard(mutex)(&apple->submit_lock);
+	if (!apple->booted || pm_runtime_status_suspended(apple_dev(apple))) {
+		dev_err(apple_dev(apple), "hang: %s job %llu; the GPU is already being reset\n",
+			engine < ARRAY_SIZE(names) ? names[engine] : "?", fence->seqno);
+		return;
+	}
 	dev_err(apple_dev(apple),
 		"hang: %s job %llu%s; stamps geometry %u fragment %u compute %u; submitted geometry %u fragment %u compute %u; fragment retired %#x; rings ta %#x 3d %#x; events %#x/%#x\n",
 		engine < ARRAY_SIZE(names) ? names[engine] : "?", fence->seqno,
@@ -2270,6 +2283,13 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	struct device *dev = apple_dev(apple);
 	int err;
 
+	/*
+	 * No clock changes while the GPU is stopped and powered off, as before
+	 * a runtime suspend (pvr_apple_power_off()); the next job's
+	 * pvr_apple_prepare_job() resumes them. Not under submit_lock: devfreq
+	 * has its own lock order.
+	 */
+	pvr_apple_devfreq_suspend(apple);
 	mutex_lock(&apple->submit_lock);
 	dev_warn(dev, "resetting the GPU\n");
 	pvr_apple_cancel_fences(apple, -ETIMEDOUT);
@@ -2299,6 +2319,8 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	mutex_unlock(&apple->submit_lock);
 	if (err)
 		dev_err(dev, "GPU reset failed: %d\n", err);
+	else
+		pvr_apple_devfreq_resume(apple);
 	return err;
 }
 
