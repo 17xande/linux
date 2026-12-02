@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple M7 motion coprocessor ("Oscar") on the A7 iPads
+ * Apple M7 and M8 motion coprocessors ("Oscar") on the A7 and A8X iPads
  *
  * The accelerometer, gyroscope and compass of the A7 iPads sit behind the
  * M7, an NXP LPC18xx-class microcontroller on UART4 (Apple's
  * /arm-io/uart4/oscar). It has no flash for its firmware: its boot ROM
  * takes CoreMotionOscarFirmware.image over the UART at every power-up.
+ *
+ * The iPad Air 2 has the M8 instead (Apple's /arm-io/uart8/oscar,
+ * oscar-version 2, firmware coremotion-oscar2-ipad5b.image), with the same
+ * sensor chips. iOS 15.8.8's AppleOscar boots and talks to both the same
+ * way: the same power-up order and delays, '?', the whole image in 512-byte
+ * writes, "OK\r\n", the same ICPA packets and commands. For version 2 it
+ * waits up to 10 s, not 1 s, for the boot ROM's '?', and it tries only the
+ * one baud rate (1.5 Mbaud without an oscar-baudrate).
  *
  * Boot: three supplies on (core, I/O, sensors, in that order), reset
  * released; the ROM sends '?', takes the whole image and answers "OK\r\n";
@@ -27,16 +35,27 @@
  * 2000 degrees/s) and a 25-30 C temperature word. Property 0 is the report interval in
  * microseconds (0 stops the sensor), property 0x16 the batch interval.
  *
+ * Each sensor is an IIO device with a buffer that the driver fills with
+ * every record, as it arrives; a record's timestamp is the arrival time of
+ * its packet, less its age by the coprocessor's clock. The coprocessor
+ * delivers on its own, so there is no trigger: nothing a user of the buffer
+ * can leave unset or clear.
+ * Polled reads stream on demand and stop after OSCAR_IDLE_MS unused.
+ *
  * All of this is from iOS 12.5.8's AppleOscar and the firmware, and was
  * checked on a J71. The M7 drops the tail of packets sent back to back, so
  * commands go out in short pieces.
  */
 
 #include <linux/completion.h>
+#include <linux/crc32.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
+#include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
+#include <linux/iio/kfifo_buf.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -44,7 +63,9 @@
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/units.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -76,6 +97,18 @@
 #define OSCAR_TEMP_NONE		0x7fffffff
 
 #define OSCAR_IDLE_MS		3000
+#define OSCAR_PENDING		8	/* samples queued for the buffer per packet */
+#define OSCAR_MIN_HZ		1
+#define OSCAR_MAX_HZ		100
+
+struct oscar_variant {
+	const char *chip;		/* "M7" or "M8", for messages */
+	const char *fw_name;		/* default, when the node names none */
+	unsigned int rom_ready_ms;	/* wait for the boot ROM's '?' */
+	u8 rom_sync;			/* byte the boot ROM trims its clock on, or 0 */
+	bool batch_is_report;		/* the batch interval is the report interval */
+	bool no_32k;			/* no 32 kHz clock: its firmware needs the patch */
+};
 
 enum oscar_state {
 	OSCAR_OFF,
@@ -93,6 +126,11 @@ enum oscar_kind {
 
 struct oscar;
 
+struct oscar_sample {
+	s32 xyz[3];
+	s64 ts;
+};
+
 struct oscar_sensor {
 	struct oscar *oscar;
 	struct iio_dev *indio_dev;
@@ -101,10 +139,15 @@ struct oscar_sensor {
 	u8 report;
 	u32 interval_us;
 	bool streaming;
+	bool buffered;			/* buffer on: stream until it goes off */
 	bool fresh;
 	unsigned long last_use;
 	s32 xyz[3];
 	s32 temp;
+	s64 ts;
+	/* filled under the oscar's lock, pushed after it is dropped */
+	struct oscar_sample pending[OSCAR_PENDING];
+	unsigned int npending;
 	struct iio_mount_matrix orientation;
 };
 
@@ -114,6 +157,7 @@ struct oscar {
 	struct regulator *core, *io, *sensors;
 	struct gpio_desc *reset;
 	bool core_on, io_on, sensors_on;
+	const struct oscar_variant *variant;
 	const char *fw_name;
 
 	spinlock_t lock;		/* rx state, samples */
@@ -156,8 +200,35 @@ static u16 oscar_checksum(const u8 *buf, size_t len)
 
 /* ---- receive side, called from the serdev receive path ---- */
 
+/*
+ * A record's time is the coprocessor's, in microseconds. The newest record
+ * of a packet is stamped with the time the packet arrived and the older ones
+ * that much earlier as the coprocessor's clock says.
+ */
+static u64 oscar_newest_time(const u8 *p, size_t len)
+{
+	u64 t, newest = 0;
+	size_t off;
+
+	for (off = 0; off + OSCAR_REC_LEN <= len; ) {
+		const u8 *r = p + off;
+
+		if (r[0] <= 1) {
+			t = get_unaligned_le64(r + 2);
+			if (t > newest)
+				newest = t;
+		}
+		if (r[1] < 10)
+			break;
+		off += r[1];
+	}
+	return newest;
+}
+
 static void oscar_sensor_report(struct oscar *o, struct oscar_sensor *s, const u8 *p, size_t len)
 {
+	s64 now = iio_get_time_ns(s->indio_dev);
+	u64 newest = oscar_newest_time(p, len), t;
 	size_t off;
 
 	for (off = 0; off + OSCAR_REC_LEN <= len; ) {
@@ -165,11 +236,19 @@ static void oscar_sensor_report(struct oscar *o, struct oscar_sensor *s, const u
 		u8 rec_len = r[1];
 
 		if (r[0] <= 1) {
+			t = get_unaligned_le64(r + 2);
 			s->xyz[0] = get_unaligned_le32(r + 0x10);
 			s->xyz[1] = get_unaligned_le32(r + 0x14);
 			s->xyz[2] = get_unaligned_le32(r + 0x18);
 			s->temp = get_unaligned_le32(r + 0x1c);
+			s->ts = now - (s64)min(newest - t, (u64)NSEC_PER_SEC) * NSEC_PER_USEC;
 			s->fresh = true;
+			if (s->buffered && s->npending < OSCAR_PENDING) {
+				struct oscar_sample *q = &s->pending[s->npending++];
+
+				memcpy(q->xyz, s->xyz, sizeof(q->xyz));
+				q->ts = s->ts;
+			}
 		}
 		if (rec_len < 10)
 			break;
@@ -190,10 +269,10 @@ static void oscar_packet(struct oscar *o, const u8 *pkt, size_t len)
 		complete(&o->fw_ready);
 		return;
 	case OSCAR_REP_LOG:
-		dev_dbg(o->dev, "M7: %.*s\n", (int)plen, payload);
+		dev_dbg(o->dev, "%s: %.*s\n", o->variant->chip, (int)plen, payload);
 		return;
 	case OSCAR_REP_BAD_PACKET:
-		dev_dbg(o->dev, "M7 rejected a packet\n");
+		dev_dbg(o->dev, "%s rejected a packet\n", o->variant->chip);
 		if (o->cmd_seq) {
 			o->cmd_failed = true;
 			complete(&o->cmd_done);
@@ -255,6 +334,33 @@ static void oscar_parse(struct oscar *o)
 	}
 }
 
+/* Hand the queued samples to the buffers, after the oscar's lock is dropped. */
+static void oscar_push_pending(struct oscar *o)
+{
+	struct oscar_sample q[OSCAR_PENDING];
+	struct {
+		s32 xyz[3];
+		aligned_s64 ts;
+	} scan = { };
+	unsigned long flags;
+	unsigned int i, j, n;
+
+	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+		struct oscar_sensor *s = &o->sensor[i];
+
+		spin_lock_irqsave(&o->lock, flags);
+		n = s->npending;
+		memcpy(q, s->pending, n * sizeof(q[0]));
+		s->npending = 0;
+		spin_unlock_irqrestore(&o->lock, flags);
+
+		for (j = 0; j < n; j++) {
+			memcpy(scan.xyz, q[j].xyz, sizeof(scan.xyz));
+			iio_push_to_buffers_with_ts(s->indio_dev, &scan, sizeof(scan), q[j].ts);
+		}
+	}
+}
+
 static size_t oscar_receive_buf(struct serdev_device *serdev, const u8 *data, size_t count)
 {
 	struct oscar *o = serdev_device_get_drvdata(serdev);
@@ -302,6 +408,7 @@ static size_t oscar_receive_buf(struct serdev_device *serdev, const u8 *data, si
 	}
 	spin_unlock_irqrestore(&o->lock, flags);
 
+	oscar_push_pending(o);
 	return count;
 }
 
@@ -430,7 +537,13 @@ static int oscar_stream(struct oscar_sensor *s, bool on)
 	if (s->streaming == on)
 		return 0;
 	if (on) {
-		ret = oscar_set_prop(o, s->dev, OSCAR_PROP_BATCH, 0);
+		/*
+		 * The M7 reports every sample with batching off. The M8 takes
+		 * the batch interval as its report interval and, with 0, samples
+		 * without ever reporting ("report=0" in its own log).
+		 */
+		ret = oscar_set_prop(o, s->dev, OSCAR_PROP_BATCH,
+				     o->variant->batch_is_report ? s->interval_us : 0);
 		if (ret)
 			return ret;
 	}
@@ -453,7 +566,7 @@ static void oscar_idle_work(struct work_struct *work)
 		struct oscar_sensor *s = &o->sensor[i];
 
 		mutex_lock(&s->lock);
-		if (s->streaming) {
+		if (s->streaming && !s->buffered) {
 			if (time_after(jiffies, s->last_use + msecs_to_jiffies(OSCAR_IDLE_MS)))
 				oscar_stream(s, false);
 			else
@@ -512,14 +625,22 @@ static const struct iio_chan_spec_ext_info oscar_ext_info[] = {
 	{ }
 };
 
-#define OSCAR_AXIS(_type, _axis, _index, _ext) {			\
+#define OSCAR_AXIS(_type, _axis, _index) {				\
 	.type = _type,							\
 	.modified = 1,							\
 	.channel2 = IIO_MOD_##_axis,					\
 	.address = _index,						\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),		\
-	.ext_info = _ext,						\
+	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
+	.ext_info = oscar_ext_info,					\
+	.scan_index = _index,						\
+	.scan_type = {							\
+		.sign = 's',						\
+		.realbits = 32,						\
+		.storagebits = 32,					\
+		.endianness = IIO_CPU,					\
+	},								\
 }
 
 #define OSCAR_TEMP {							\
@@ -527,26 +648,30 @@ static const struct iio_chan_spec_ext_info oscar_ext_info[] = {
 	.address = 3,							\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |			\
 			      BIT(IIO_CHAN_INFO_SCALE),			\
+	.scan_index = -1,						\
 }
 
 static const struct iio_chan_spec oscar_accel_channels[] = {
-	OSCAR_AXIS(IIO_ACCEL, X, 0, oscar_ext_info),
-	OSCAR_AXIS(IIO_ACCEL, Y, 1, oscar_ext_info),
-	OSCAR_AXIS(IIO_ACCEL, Z, 2, oscar_ext_info),
+	OSCAR_AXIS(IIO_ACCEL, X, 0),
+	OSCAR_AXIS(IIO_ACCEL, Y, 1),
+	OSCAR_AXIS(IIO_ACCEL, Z, 2),
+	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static const struct iio_chan_spec oscar_gyro_channels[] = {
-	OSCAR_AXIS(IIO_ANGL_VEL, X, 0, NULL),
-	OSCAR_AXIS(IIO_ANGL_VEL, Y, 1, NULL),
-	OSCAR_AXIS(IIO_ANGL_VEL, Z, 2, NULL),
+	OSCAR_AXIS(IIO_ANGL_VEL, X, 0),
+	OSCAR_AXIS(IIO_ANGL_VEL, Y, 1),
+	OSCAR_AXIS(IIO_ANGL_VEL, Z, 2),
 	OSCAR_TEMP,
+	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static const struct iio_chan_spec oscar_magn_channels[] = {
-	OSCAR_AXIS(IIO_MAGN, X, 0, NULL),
-	OSCAR_AXIS(IIO_MAGN, Y, 1, NULL),
-	OSCAR_AXIS(IIO_MAGN, Z, 2, NULL),
+	OSCAR_AXIS(IIO_MAGN, X, 0),
+	OSCAR_AXIS(IIO_MAGN, Y, 1),
+	OSCAR_AXIS(IIO_MAGN, Z, 2),
 	OSCAR_TEMP,
+	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const *chan,
@@ -557,6 +682,10 @@ static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 		return oscar_sample(s, chan->address, val);
+	case IIO_CHAN_INFO_SAMP_FREQ:
+		*val = USEC_PER_SEC;
+		*val2 = s->interval_us;
+		return IIO_VAL_FRACTIONAL;
 	case IIO_CHAN_INFO_SCALE:
 		switch (chan->type) {
 		case IIO_ACCEL:		/* 1/65536 g in m/s^2 */
@@ -583,8 +712,75 @@ static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const 
 	}
 }
 
+/* A new rate takes effect at once when the sensor is streaming. */
+static int oscar_write_raw(struct iio_dev *indio_dev, struct iio_chan_spec const *chan,
+			   int val, int val2, long mask)
+{
+	struct oscar_sensor *s = *(struct oscar_sensor **)iio_priv(indio_dev);
+	u64 uhz = (u64)val * MICRO + val2;
+	int ret = 0;
+
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+		return -EINVAL;
+	if (val < 0 || val2 < 0 || uhz < OSCAR_MIN_HZ * MICRO || uhz > OSCAR_MAX_HZ * MICRO)
+		return -EINVAL;
+
+	mutex_lock(&s->lock);
+	s->interval_us = div64_u64((u64)USEC_PER_SEC * MICRO, uhz);
+	if (s->streaming) {
+		ret = oscar_stream(s, false);
+		if (!ret)
+			ret = oscar_stream(s, true);
+	}
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
 static const struct iio_info oscar_iio_info = {
 	.read_raw = oscar_read_raw,
+	.write_raw = oscar_write_raw,
+};
+
+/* The buffer streams for as long as it is on, without the idle timeout. */
+static int oscar_buffer_postenable(struct iio_dev *indio_dev)
+{
+	struct oscar_sensor *s = *(struct oscar_sensor **)iio_priv(indio_dev);
+	unsigned long flags;
+	int ret;
+
+	if (s->oscar->state != OSCAR_RUN)
+		return -EAGAIN;
+	mutex_lock(&s->lock);
+	ret = oscar_stream(s, true);
+	if (!ret) {
+		spin_lock_irqsave(&s->oscar->lock, flags);
+		s->buffered = true;
+		spin_unlock_irqrestore(&s->oscar->lock, flags);
+	}
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
+static int oscar_buffer_predisable(struct iio_dev *indio_dev)
+{
+	struct oscar_sensor *s = *(struct oscar_sensor **)iio_priv(indio_dev);
+	unsigned long flags;
+
+	mutex_lock(&s->lock);
+	spin_lock_irqsave(&s->oscar->lock, flags);
+	s->buffered = false;
+	s->npending = 0;
+	spin_unlock_irqrestore(&s->oscar->lock, flags);
+	/* polled reads may still want it; the idle work stops it later */
+	s->last_use = jiffies;
+	mutex_unlock(&s->lock);
+	schedule_delayed_work(&s->oscar->idle_work, msecs_to_jiffies(OSCAR_IDLE_MS));
+	return 0;
+}
+
+static const struct iio_buffer_setup_ops oscar_buffer_ops = {
+	.postenable = oscar_buffer_postenable,
+	.predisable = oscar_buffer_predisable,
 };
 
 static int oscar_register(struct oscar *o)
@@ -604,13 +800,19 @@ static int oscar_register(struct oscar *o)
 	int i, ret;
 
 	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
-		struct iio_dev *indio_dev = o->sensor[i].indio_dev;
+		struct oscar_sensor *s = &o->sensor[i];
+		struct iio_dev *indio_dev = s->indio_dev;
 
 		indio_dev->name = kinds[i].name;
 		indio_dev->info = &oscar_iio_info;
 		indio_dev->modes = INDIO_DIRECT_MODE;
 		indio_dev->channels = kinds[i].channels;
 		indio_dev->num_channels = kinds[i].num_channels;
+
+		ret = devm_iio_kfifo_buffer_setup(o->dev, indio_dev,
+						  &oscar_buffer_ops);
+		if (ret)
+			return ret;
 		ret = devm_iio_device_register(o->dev, indio_dev);
 		if (ret)
 			return ret;
@@ -639,7 +841,123 @@ static void oscar_power_off(struct oscar *o)
 	o->core_on = false;
 }
 
-static int oscar_boot(struct oscar *o, const struct firmware *fw)
+/*
+ * The M8's boot ROM runs from its internal oscillator and trims it on bytes
+ * from the AP before it says anything: it reads 0x80 bytes, nudging the trim,
+ * until one arrives intact, and only then sends '?'. Without them it waits
+ * forever (seen over SWD on a J81: the ROM polls its UART in that loop).
+ * Send them one at a time, so that none is left over for the image.
+ */
+static int oscar_rom_wait(struct oscar *o)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(o->variant->rom_ready_ms);
+	u8 sync = o->variant->rom_sync;
+
+	if (!sync)
+		return wait_for_completion_timeout(&o->rom_ready, end - jiffies) ? 0 : -ETIMEDOUT;
+
+	do {
+		serdev_device_write_buf(o->serdev, &sync, 1);
+		if (wait_for_completion_timeout(&o->rom_ready, 1))
+			return 0;
+	} while (time_before(jiffies, end));
+	return -ETIMEDOUT;
+}
+
+/*
+ * Under Linux the J81's M8 never gets its 32 kHz clock: its alarm timer
+ * (0x40040000) stands still. Where iOS has it from is not known yet. The
+ * ipad5b firmware waits for that counter at start, takes every time stamp
+ * from it and sleeps deeply until its alarm, so it hangs, reports nothing or
+ * panics on a time stamp. For that one image, patch it to count time on its
+ * free-running 1 MHz timer (0x400e0008) and to sleep lightly:
+ *
+ *   0x1ffc4ade  counter read -> ~TC of the 1 MHz timer (a stub at 0x1ffc5bd2)
+ *   0x1ffc5bce  wait for the RTC to start -> return at once
+ *   0x1ffc5c2e  preset the RTC -> return at once
+ *   0x1ffc49d0  "RTC clock is broken" check after deep sleep -> skipped
+ *   0x1ffc879a  time scale 15625/512 (32 kHz ticks to us) -> 512/512
+ *   0x1ffc8768  counter wrapped -> a stub at 0x1ffc5c30 that adds the 2^32 us
+ *               itself (IRQs off, sequence count kept), as the alarm IRQ
+ *               that does it in the original never fires
+ *   0x1ffc48b6  idle -> always the light sleep (WFI, clocks on); nothing
+ *               wakes it from the deep one
+ *
+ * The bytes are our own code; Apple's image is recognised by its CRC, and
+ * both header CRCs are recomputed for the boot ROM.
+ */
+struct oscar_fw_patch {
+	u32 addr;
+	u8 len;
+	u8 bytes[44];
+};
+
+static const struct oscar_fw_patch oscar_ipad5b_patches[] = {
+	{ 0x1ffc4ade,  6, { 0x01, 0xf0, 0x78, 0xb8, 0x00, 0xbf } },
+	{ 0x1ffc5bce, 18, { 0x00, 0x20, 0x70, 0x47, 0x02, 0x48, 0x00, 0x68, 0xc0, 0x43,
+			    0x70, 0x47, 0x00, 0xbf, 0x08, 0x00, 0x0e, 0x40 } },
+	{ 0x1ffc5c2e,  2, { 0x70, 0x47 } },
+	{ 0x1ffc5c30, 44, { 0x42, 0x1a, 0xb2, 0xf1, 0x00, 0x4f, 0x0e, 0xd9, 0xef, 0xf3,
+			    0x10, 0x83, 0x72, 0xb6, 0xa2, 0x68, 0x01, 0x32, 0xa2, 0x60,
+			    0x01, 0x36, 0x66, 0x60, 0xe0, 0x60, 0x01, 0x32, 0xa2, 0x60,
+			    0x22, 0x61, 0x83, 0xf3, 0x10, 0x88, 0x00, 0xe0, 0x08, 0x46,
+			    0x02, 0xf0, 0x9c, 0xbd } },
+	{ 0x1ffc49d0,  2, { 0x2b, 0xe0 } },
+	{ 0x1ffc879a,  4, { 0x40, 0xf2, 0x00, 0x23 } },
+	{ 0x1ffc8768,  4, { 0xfd, 0xf7, 0x62, 0xba } },
+	{ 0x1ffc48b6,  2, { 0x00, 0xbf } },
+};
+
+#define OSCAR_FW_HDR		16
+#define OSCAR_FW_BASE		0x1ffb0000
+#define OSCAR_IPAD5B_CRC	0xbfa66965	/* AOFB-27~139418 */
+
+static u32 oscar_crc32(const void *p, size_t len)
+{
+	return ~crc32_le(~0, p, len);
+}
+
+/* Returns a patched copy to kvfree(), NULL to use the image as it is. */
+static u8 *oscar_fixup_firmware(struct oscar *o, const struct firmware *fw)
+{
+	size_t plen = fw->size - OSCAR_FW_HDR;
+	u8 *data;
+	int i;
+
+	if (!o->variant->no_32k)
+		return NULL;
+	if (fw->size < OSCAR_FW_HDR || get_unaligned_le32(fw->data + 4) * 4 != plen ||
+	    get_unaligned_le32(fw->data + 8) != OSCAR_IPAD5B_CRC ||
+	    oscar_crc32(fw->data + OSCAR_FW_HDR, plen) != OSCAR_IPAD5B_CRC) {
+		dev_warn(o->dev,
+			 "%s firmware is not the one this driver can patch (CRC %08x, not %08x): it will wait for a 32 kHz clock it does not get\n",
+			 o->variant->chip,
+			 fw->size >= OSCAR_FW_HDR ? get_unaligned_le32(fw->data + 8) : 0,
+			 OSCAR_IPAD5B_CRC);
+		return NULL;
+	}
+
+	data = kvmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (!data)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(oscar_ipad5b_patches); i++) {
+		const struct oscar_fw_patch *f = &oscar_ipad5b_patches[i];
+		size_t off = f->addr - OSCAR_FW_BASE;
+
+		if (off + f->len > plen) {
+			kvfree(data);
+			return NULL;
+		}
+		memcpy(data + OSCAR_FW_HDR + off, f->bytes, f->len);
+	}
+	put_unaligned_le32(oscar_crc32(data + OSCAR_FW_HDR, plen), data + 8);
+	put_unaligned_le32(oscar_crc32(data, 12), data + 12);
+	dev_info(o->dev, "%s firmware patched to run without its 32 kHz clock\n",
+		 o->variant->chip);
+	return data;
+}
+
+static int oscar_boot(struct oscar *o, const u8 *image, size_t size)
 {
 	unsigned long flags;
 	u8 build[0x80];
@@ -676,9 +994,9 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 	msleep(20);
 	gpiod_set_value_cansleep(o->reset, 0);
 
-	if (!wait_for_completion_timeout(&o->rom_ready, msecs_to_jiffies(1000))) {
-		dev_err(o->dev, "no answer from the M7 boot ROM\n");
-		ret = -ETIMEDOUT;
+	ret = oscar_rom_wait(o);
+	if (ret) {
+		dev_err(o->dev, "no answer from the %s boot ROM\n", o->variant->chip);
 		goto fail;
 	}
 
@@ -686,29 +1004,32 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 	o->state = OSCAR_ROM_LOAD;
 	spin_unlock_irqrestore(&o->lock, flags);
 
-	ret = serdev_device_write(o->serdev, fw->data, fw->size, msecs_to_jiffies(5000));
+	ret = serdev_device_write(o->serdev, image, size, msecs_to_jiffies(5000));
 	if (ret < 0)
 		goto fail;
-	if (ret != fw->size) {
+	if (ret != size) {
 		ret = -EIO;
 		goto fail;
 	}
 	if (!wait_for_completion_timeout(&o->rom_done, msecs_to_jiffies(20000))) {
-		dev_err(o->dev, "the M7 boot ROM did not answer the image\n");
+		dev_err(o->dev, "the %s boot ROM did not answer the image\n", o->variant->chip);
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
 	if (!o->rom_ok) {
-		dev_err(o->dev, "the M7 boot ROM refused the image\n");
+		/* the M8's ROM answers F0 to F4: magic, size, header CRC, image CRC, base */
+		dev_err(o->dev, "the %s boot ROM refused the image (%c%c)\n", o->variant->chip,
+			isprint(o->line[0]) ? o->line[0] : '?',
+			isprint(o->line[1]) ? o->line[1] : '?');
 		ret = -EINVAL;
 		goto fail;
 	}
 	if (!wait_for_completion_timeout(&o->fw_ready, msecs_to_jiffies(2000)))
-		dev_warn(o->dev, "no ready report from the M7 firmware\n");
+		dev_warn(o->dev, "no ready report from the %s firmware\n", o->variant->chip);
 
 	if (!oscar_get_prop(o, OSCAR_DEV_SYSTEM, OSCAR_PROP_BUILD, build, &n)) {
 		build[n] = 0;
-		dev_info(o->dev, "M7 firmware %s\n", build);
+		dev_info(o->dev, "%s firmware %s\n", o->variant->chip, build);
 	}
 
 	for (i = 0; i < OSCAR_NUM_SENSORS; i++)
@@ -724,6 +1045,7 @@ static void oscar_boot_work(struct work_struct *work)
 {
 	struct oscar *o = container_of(work, struct oscar, boot_work);
 	const struct firmware *fw;
+	u8 *patched;
 	int ret, tries;
 
 	for (tries = 0; tries < 10; tries++) {
@@ -737,14 +1059,16 @@ static void oscar_boot_work(struct work_struct *work)
 		return;
 	}
 
+	patched = oscar_fixup_firmware(o, fw);
 	for (tries = 0; tries < 2; tries++) {
-		ret = oscar_boot(o, fw);
+		ret = oscar_boot(o, patched ?: fw->data, fw->size);
 		if (!ret)
 			break;
 	}
+	kvfree(patched);
 	release_firmware(fw);
 	if (ret) {
-		dev_err(o->dev, "M7 boot failed: %d\n", ret);
+		dev_err(o->dev, "%s boot failed: %d\n", o->variant->chip, ret);
 		return;
 	}
 
@@ -756,6 +1080,23 @@ static void oscar_boot_work(struct work_struct *work)
 		}
 		o->registered = true;
 	}
+}
+
+/* As iio_read_mount_matrix(), for a property of another name. */
+static int oscar_read_matrix(struct device *dev, const char *prop, struct iio_mount_matrix *m)
+{
+	static const char * const identity[] = { "1", "0", "0", "0", "1", "0", "0", "0", "1" };
+	int ret;
+
+	ret = device_property_read_string_array(dev, prop, m->rotation, ARRAY_SIZE(m->rotation));
+	if (ret == ARRAY_SIZE(m->rotation))
+		return 0;
+	if (ret >= 0)
+		return -EINVAL;
+	if (ret != -EINVAL)
+		return ret;
+	memcpy(m->rotation, identity, sizeof(identity));
+	return 0;
 }
 
 static int oscar_probe(struct serdev_device *serdev)
@@ -788,8 +1129,13 @@ static int oscar_probe(struct serdev_device *serdev)
 	INIT_DELAYED_WORK(&o->idle_work, oscar_idle_work);
 	serdev_device_set_drvdata(serdev, o);
 
-	o->fw_name = "apple/s5l8960x-oscar.bin";
+	o->variant = device_get_match_data(dev);
+	if (!o->variant)
+		return -ENODEV;
+	o->fw_name = o->variant->fw_name;
 	device_property_read_string(dev, "firmware-name", &o->fw_name);
+	if (!o->fw_name)
+		return dev_err_probe(dev, -EINVAL, "no firmware-name\n");
 
 	o->core = devm_regulator_get(dev, "core");
 	if (IS_ERR(o->core))
@@ -821,13 +1167,18 @@ static int oscar_probe(struct serdev_device *serdev)
 		s->temp = OSCAR_TEMP_NONE;
 	}
 	/*
-	 * The board's mount-matrix is the accelerometer's; the gyroscope and
-	 * compass are other chips whose axes are not known yet, so they
-	 * report in their own frame without a matrix.
+	 * The gyroscope and the compass are chips of their own, each with
+	 * its own axes on the board.
 	 */
 	ret = iio_read_mount_matrix(dev, &o->sensor[OSCAR_ACCEL].orientation);
+	if (!ret)
+		ret = oscar_read_matrix(dev, "gyro-mount-matrix",
+					&o->sensor[OSCAR_GYRO].orientation);
+	if (!ret)
+		ret = oscar_read_matrix(dev, "magn-mount-matrix",
+					&o->sensor[OSCAR_MAGN].orientation);
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "bad mount matrix\n");
 
 	serdev_device_set_client_ops(serdev, &oscar_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
@@ -866,10 +1217,47 @@ static int oscar_suspend(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(oscar_pm_ops, oscar_suspend, NULL);
+/* Sensors whose buffer is on stream again; polled ones start on demand. */
+static int oscar_resume(struct device *dev)
+{
+	struct oscar *o = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (o->state != OSCAR_RUN)
+		return 0;
+	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+		struct oscar_sensor *s = &o->sensor[i];
+
+		mutex_lock(&s->lock);
+		ret = s->buffered ? oscar_stream(s, true) : 0;
+		mutex_unlock(&s->lock);
+		if (ret)
+			dev_warn(dev, "cannot restart the %s stream: %d\n",
+				 s->indio_dev->name, ret);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(oscar_pm_ops, oscar_suspend, oscar_resume);
+
+static const struct oscar_variant oscar_m7 = {
+	.chip = "M7",
+	.fw_name = "apple/s5l8960x-oscar.bin",
+	.rom_ready_ms = 1000,
+};
+
+/* The firmware image is per board (ipad5, ipad5b): the node names it. */
+static const struct oscar_variant oscar_m8 = {
+	.chip = "M8",
+	.rom_sync = 0x80,
+	.rom_ready_ms = 10000,
+	.batch_is_report = true,
+	.no_32k = true,
+};
 
 static const struct of_device_id oscar_of_match[] = {
-	{ .compatible = "apple,s5l8960x-oscar" },
+	{ .compatible = "apple,s5l8960x-oscar", .data = &oscar_m7 },
+	{ .compatible = "apple,t7000-oscar", .data = &oscar_m8 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, oscar_of_match);
@@ -885,6 +1273,7 @@ static struct serdev_device_driver oscar_driver = {
 };
 module_serdev_device_driver(oscar_driver);
 
-MODULE_DESCRIPTION("Apple M7 motion coprocessor (accelerometer, gyroscope, compass)");
+MODULE_DESCRIPTION("Apple M7/M8 motion coprocessor (accelerometer, gyroscope, compass)");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/s5l8960x-oscar.bin");
+MODULE_FIRMWARE("apple/t7001-oscar.bin");
