@@ -57,12 +57,16 @@ properties:
           - adi,adt7468
             # Analog Devices LT7182S Dual Channel 6A, 20V PolyPhase Step-Down Silent Switcher
           - adi,lt7182s
+            # Alps HSCDTD602A magnetometer (the compass of the A12 iPhones)
+          - alps,hscdtd602a
             # AMS iAQ-Core VOC Sensor
           - ams,iaq-core
             # Aosong temperature & humidity sensors with I2C interface
           - aosong,aht10
           - aosong,aht20
           - aosong,dht20
+            # Apple CT721 ambient light sensor (the A12 iPhones)
+          - apple,ct721
             # Arduino microcontroller interface over SPI on UnoQ board
           - arduino,unoq-mcu
             # Temperature monitoring of Astera Labs PT5161L PCIe retimer

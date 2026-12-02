@@ -55,10 +55,11 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 				       const struct v4l2_ctrl_h264_sps *sps)
 {
 	const struct apple_vxd_dev *vxd = ctx->vxd;
+	u32 chroma;
 
 	/*
-	 * Reject the profiles whose tools the 8-bit 4:2:0 decoder lacks;
-	 * High 10/4:2:2/4:4:4 are caught by the chroma/bit-depth checks below.
+	 * Reject the profiles whose tools the decoder lacks; High 10, 4:2:2
+	 * and 4:4:4 are decided by the chroma/bit-depth checks below.
 	 * No allow-list: the control's default (profile_idc 0, before
 	 * userspace sets an SPS) must pass, or TRY_EXT_CTRLS on the current
 	 * values fails (v4l2-compliance).  What the AVC
@@ -66,6 +67,7 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 	 * picture.
 	 */
 	switch (sps->profile_idc) {
+	case 44: /* CAVLC 4:4:4 intra */
 	case 88: /* extended: data partitioning */
 	case 83: /* scalable baseline */
 	case 86: /* scalable high */
@@ -82,13 +84,21 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 		break;
 	}
 
-	if (sps->chroma_format_idc > 1) {
-		dev_dbg(vxd->dev, "sps: chroma format 4:2:2/4:4:4 not supported\n");
+	/*
+	 * 4:2:0, 4:2:2 and 4:4:4 in 8 bits, 4:2:0 also in 10 (P010): V4L2 has
+	 * no format for 10-bit 4:2:2 or 4:4:4.  The default SPS (all zero) is
+	 * 8-bit 4:2:0.
+	 */
+	chroma = V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) ? sps->chroma_format_idc : 1;
+	if (chroma < 1 || chroma > 3 ||
+	    sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
+		dev_dbg(vxd->dev, "sps: chroma format %u not supported\n", chroma);
 		return -EINVAL;
 	}
-
-	if (sps->bit_depth_luma_minus8 > 0 || sps->bit_depth_chroma_minus8 > 0) {
-		dev_dbg(vxd->dev, "sps: 10-bit not supported\n");
+	if (sps->bit_depth_chroma_minus8 != sps->bit_depth_luma_minus8 ||
+	    (sps->bit_depth_luma_minus8 &&
+	     (sps->bit_depth_luma_minus8 != 2 || chroma != 1))) {
+		dev_dbg(vxd->dev, "sps: only 8 bits, or 10 in 4:2:0\n");
 		return -EINVAL;
 	}
 
@@ -153,6 +163,7 @@ static int apple_vxd_h264_start(struct apple_vxd_ctx *ctx)
 	}
 	h->first_picture = true;
 	ctx->priv = h;
+	ctx->hw_ctx = apple_vxd_next_hw_ctx(vxd, false);
 
 	dev_dbg(vxd->dev,
 		"h264: context buffers: cavlc %#x, intra %#x (%u bytes), stream state %#x (%u bytes)\n",
@@ -187,9 +198,18 @@ static void apple_vxd_h264_stop(struct apple_vxd_ctx *ctx)
 static enum apple_vxd_image_fmt
 apple_vxd_h264_get_image_fmt(struct apple_vxd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
+	const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
+	u32 chroma;
+
 	if (ctrl->id != V4L2_CID_STATELESS_H264_SPS)
 		return APPLE_VXD_IMG_FMT_ANY;
-
+	chroma = V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) ? sps->chroma_format_idc : 1;
+	if (chroma == 3)
+		return APPLE_VXD_IMG_FMT_444_8BIT;
+	if (chroma == 2)
+		return APPLE_VXD_IMG_FMT_422_8BIT;
+	if (sps->bit_depth_luma_minus8 == 2)
+		return APPLE_VXD_IMG_FMT_420_10BIT;
 	return APPLE_VXD_IMG_FMT_420_8BIT;
 }
 
@@ -305,7 +325,8 @@ static const char *apple_vxd_h264_check_refs(const struct apple_vxd_h264_ctx *h,
 	return NULL;
 }
 
-static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
+static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
+			      struct apple_vxd_run *run)
 {
 	const struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
 	const struct v4l2_ctrl_h264_scaling_matrix *scaling;
@@ -316,7 +337,6 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 	struct apple_vxd_dev *vxd = ctx->vxd;
 	struct apple_vxd_h264_frame f = { };
 	struct apple_vxd_cmdbuf *cb = NULL;
-	struct apple_vxd_run run;
 	const char *why = NULL;
 	struct vb2_queue *cap_q;
 	struct apple_vxd_buffer *dst;
@@ -326,7 +346,7 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 	u32 stride;
 	int ret;
 
-	apple_vxd_run_preamble(ctx, &run);
+	apple_vxd_run_preamble(ctx, run);
 
 	if (!vxd->hw_ready || vxd->fw_panicked) {
 		dev_dbg(vxd->dev,
@@ -362,8 +382,8 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 		goto out_why;
 	}
 
-	src_len = vb2_get_plane_payload(&run.src->vb2_buf, 0);
-	src = vb2_plane_vaddr(&run.src->vb2_buf, 0);
+	src_len = vb2_get_plane_payload(&run->src->vb2_buf, 0);
+	src = vb2_plane_vaddr(&run->src->vb2_buf, 0);
 	if (!src) {
 		why = "OUTPUT buffer has no kernel mapping";
 		ret = -EINVAL;
@@ -393,11 +413,11 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 	f.slices = h->slices;
 	f.nslices = nslices;
 	f.ref_slots = (const u8 (*)[2][V4L2_H264_REF_LIST_LEN])h->ref_slots;
-	f.src_va = apple_vxd_buf_va(run.src);
-	f.dst_luma = apple_vxd_buf_va(run.dst);
+	f.src_va = apple_vxd_buf_va(run->src);
+	f.dst_luma = apple_vxd_buf_va(run->dst);
 	f.dst_chroma = f.dst_luma + stride * pix->height;
 	f.dst_stride = stride;
-	f.colocated = apple_vxd_buf_aux_va(run.dst);
+	f.colocated = apple_vxd_buf_aux_va(run->dst);
 	f.bufs.cavlc = h->cavlc.va;
 	f.bufs.intra = h->intra.va;
 	f.bufs.stream_state = h->stream_state.va;
@@ -442,7 +462,7 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 		goto out_why;
 
 	/* Keep the slot numbering used by this picture with its stored motion. */
-	dst = container_of(run.dst, struct apple_vxd_buffer, base.vb);
+	dst = container_of(run->dst, struct apple_vxd_buffer, base.vb);
 	dst->h264_ref_valid = 0;
 	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
 		const struct v4l2_h264_dpb_entry *e = &dp->dpb[i];
@@ -455,10 +475,10 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 
 	dev_dbg(vxd->dev,
 		"decode: src %u va %#x (%zu bytes, %u slices, first %c NAL %#x+%u, header %u bits), dst %u Y %#x UV %#x stride %u, %zu command bytes in buf %u (va %#x), %u packets\n",
-		run.src->vb2_buf.index, f.src_va, src_len, nslices,
+		run->src->vb2_buf.index, f.src_va, src_len, nslices,
 		"PBIps"[h->slices[0].slice_type % 5],
 		h->slices[0].nal_offset, h->slices[0].nal_size,
-		8 + h->slices[0].header_bits_raw, run.dst->vb2_buf.index,
+		8 + h->slices[0].header_bits_raw, run->dst->vb2_buf.index,
 		f.dst_luma, f.dst_chroma, stride, cb->used, cb->index,
 		cb->va, cb->npackets);
 
@@ -467,8 +487,8 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx)
 	 * the submit, after which the job may finish (and the request with
 	 * it) at any moment.
 	 */
-	apple_vxd_run_postamble(ctx, &run);
-	ret = apple_vxd_submit(ctx, cb);
+	apple_vxd_run_postamble(ctx, run);
+	ret = apple_vxd_submit(ctx, cb, run);
 	if (ret) {
 		dev_warn_ratelimited(vxd->dev, "decode: submit failed: %d\n", ret);
 		if (cb->state == APPLE_VXD_CMDBUF_HOST)
@@ -484,7 +504,7 @@ out_why:
 out:
 	if (cb)
 		apple_vxd_cmdbuf_put(vxd, cb);
-	apple_vxd_run_postamble(ctx, &run);
+	apple_vxd_run_postamble(ctx, run);
 	return ret;
 }
 
@@ -524,10 +544,9 @@ static const struct apple_vxd_ctrl_desc apple_vxd_h264_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 		.cfg.min = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
-		.cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422_INTRA,
+		.cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_INTRA,
 		.cfg.menu_skip_mask =
-			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED) |
-			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE),
+			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 		.cfg.def = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
 	},
 	{
@@ -548,6 +567,18 @@ apple_vxd_h264_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12,
 		.image_fmt = APPLE_VXD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010,
+		.image_fmt = APPLE_VXD_IMG_FMT_420_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV16,
+		.image_fmt = APPLE_VXD_IMG_FMT_422_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV24,
+		.image_fmt = APPLE_VXD_IMG_FMT_444_8BIT,
 	},
 };
 

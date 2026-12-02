@@ -27,6 +27,8 @@
 #include <linux/of.h>
 #include <linux/unaligned.h>
 #include <linux/spi/spi.h>
+#include <sound/soc.h>
+#include <sound/soc-dapm.h>
 
 #define CMD_ADDR	0x80
 #define CMD_COUNT	0x81
@@ -340,7 +342,7 @@ static const struct cs42l75_op cs42l75_speaker_ops[] = {
 	 * and ch0.
 	 */
 	{ 'W', 0x32002a, 0, 0x3b }, { 'W', 0x300000, 0, 0x00 },
-	{ 'W', 0x32002c, 0, 0x3a }, { 'W', 0x300002, 0, 0x00 },
+	{ 'W', 0x32002c, 0, 0x3a }, { 'W', 0x300002, 0, 0x00 }, { 'W', 0x300003, 0, 0x00 },
 	{ 'M', 0x010004, 0x20, 0x20 },			/* mixer on */
 	{ 'W', 0x320001, 0, 0x58 }, { 'W', 0x320000, 0, 0x59 },
 	{ 'W', 0x41000a, 0, 0x0d },
@@ -574,6 +576,159 @@ out:
 	return ret;
 }
 
+/*
+ * Recording from the four microphones, each on its own ADC, as iOS records
+ * a video: 48 kHz on ASP2, the codec providing its clocks, the samples
+ * 24-bit in slots 0-3 (ADC1-4) of a 96-clock frame, which the SoC's MCA
+ * takes on switch port 4. On the iPhone XR: ADC1 the main microphone
+ * (bottom, left of the connector), ADC2 the rear one by the camera, ADC3
+ * the front one at the earpiece, ADC4 the one by the loudspeaker. A voice
+ * memo uses only the main microphone, ADC1 in slot 0.
+ */
+struct cs42l75_reg {
+	u32 reg;
+	u8 val;
+};
+
+/* What iOS has in the ADC and filter pages while it records (gain, HPF) */
+static const struct cs42l75_reg cs42l75_record_regs[] = {
+	/* ADC2-4, as iOS sets them up for a video */
+	{ 0x030004, 0xf0 },
+	{ 0x030019, 0x03 },
+	{ 0x030023, 0x03 },
+	{ 0x030027, 0x10 },
+	{ 0x030049, 0x1f },
+	{ 0x140002, 0x3c },
+	{ 0x140004, 0x70 },
+	{ 0x140005, 0x3c },
+	{ 0x140007, 0x70 },
+	{ 0x140008, 0x01 },
+	{ 0x140009, 0x8b },
+	{ 0x14000b, 0x05 },
+	{ 0x14000c, 0xf6 },
+	{ 0x14000d, 0x05 },
+	{ 0x14000e, 0xf6 },
+	{ 0x140010, 0x03 },
+	{ 0x14001b, 0x02 },
+	{ 0x14001c, 0x0f },
+	{ 0x14001d, 0x28 },
+	{ 0x14001e, 0x2d },
+	{ 0x14001f, 0x05 },
+	{ 0x140020, 0x40 },
+	{ 0x140021, 0x0c },
+	{ 0x140022, 0x10 },
+	{ 0x140024, 0x15 },
+	{ 0x140026, 0x0f },
+	{ 0x140027, 0x80 },
+	{ 0x140028, 0x17 },
+	{ 0x140029, 0x30 },
+	{ 0x140032, 0x01 },
+	{ 0x140033, 0x8b },
+	{ 0x14003a, 0x03 },
+	{ 0x140045, 0x02 },
+	{ 0x14004a, 0x40 },
+	{ 0x150002, 0x24 },
+	{ 0x150004, 0x40 },
+	{ 0x150005, 0x40 },
+	{ 0x150006, 0x33 },
+	{ 0x150011, 0x03 },
+	{ 0x150017, 0x20 },
+};
+
+static struct cs42l75 *cs42l75_from_widget(struct snd_soc_dapm_widget *w)
+{
+	return snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+}
+
+static int cs42l75_micbias_event(struct snd_soc_dapm_widget *w,
+				 struct snd_kcontrol *kcontrol, int event)
+{
+	struct cs42l75 *cs = cs42l75_from_widget(w);
+
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		int ret = cs42l75_write(cs, 0x01000a, 0xaa);	/* bias 1-4 */
+
+		usleep_range(10000, 11000);
+		return ret;
+	}
+	return cs42l75_write(cs, 0x01000a, 0x00);
+}
+
+static int cs42l75_adc_event(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct cs42l75 *cs = cs42l75_from_widget(w);
+	int i, ret;
+
+	if (!SND_SOC_DAPM_EVENT_ON(event))
+		return cs42l75_update(cs, 0x010003, 0x0f, 0x0f);	/* ADC1-4 down */
+	for (i = 0; i < ARRAY_SIZE(cs42l75_record_regs); i++) {
+		ret = cs42l75_write(cs, cs42l75_record_regs[i].reg, cs42l75_record_regs[i].val);
+		if (ret)
+			return ret;
+	}
+	return cs42l75_update(cs, 0x010003, 0x0f, 0x00);		/* ADC1-4 up */
+}
+
+static int cs42l75_asp2_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	static const u8 setup[] = { 0x30, 0x7d, 0x00, 0x5f, 0x38, 0x82 };
+	struct cs42l75 *cs = cs42l75_from_widget(w);
+	int i, ret = 0;
+
+	if (!SND_SOC_DAPM_EVENT_ON(event)) {
+		for (i = 0; !ret && i < 4; i++)
+			ret = cs42l75_write(cs, 0x32000a + i, 0x00);
+		return ret ?: cs42l75_update(cs, 0x010009, 0x08, 0x00);
+	}
+	/* ASP2: N/M 0x30/0x7d of 12 MHz, 96 clocks a frame, the codec master */
+	for (i = 0; !ret && i < ARRAY_SIZE(setup); i++)
+		ret = cs42l75_write(cs, 0x020007 + i, setup[i]);
+	/* TX ch0-3 at clocks 0, 24, 48, 72, 24-bit, from ADC1-4 */
+	for (i = 0; !ret && i < 4; i++)
+		ret = cs42l75_write(cs, 0x420000 + i, 24 * i) ?:
+		      cs42l75_write(cs, 0x42000a + i, 0x06) ?:
+		      cs42l75_write(cs, 0x32000a + i, 0x04 + i);
+	return ret ?:
+	       cs42l75_update(cs, 0x420014, 0x04, 0x04) ?:
+	       cs42l75_update(cs, 0x010009, 0x08, 0x08);	/* ASP2 data out */
+}
+
+static const struct snd_soc_dapm_widget cs42l75_widgets[] = {
+	SND_SOC_DAPM_INPUT("MICS"),
+	SND_SOC_DAPM_SUPPLY("MICBIAS", SND_SOC_NOPM, 0, 0, cs42l75_micbias_event,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_ADC_E("ADCS", NULL, SND_SOC_NOPM, 0, 0, cs42l75_adc_event,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_OUT_E("ASP2 TX", "Capture", 0, SND_SOC_NOPM, 0, 0,
+			       cs42l75_asp2_event, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+};
+
+static const struct snd_soc_dapm_route cs42l75_routes[] = {
+	{ "ADCS", NULL, "MICS" },
+	{ "ADCS", NULL, "MICBIAS" },
+	{ "ASP2 TX", NULL, "ADCS" },
+};
+
+static const struct snd_soc_component_driver cs42l75_component = {
+	.dapm_widgets = cs42l75_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(cs42l75_widgets),
+	.dapm_routes = cs42l75_routes,
+	.num_dapm_routes = ARRAY_SIZE(cs42l75_routes),
+};
+
+static struct snd_soc_dai_driver cs42l75_dai = {
+	.name = "cs42l75-asp2",
+	.capture = {
+		.stream_name = "Capture",
+		.channels_min = 1,
+		.channels_max = 4,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S24_LE | SNDRV_PCM_FMTBIT_S32_LE,
+	},
+};
+
 static int cs42l75_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -628,6 +783,10 @@ static int cs42l75_probe(struct spi_device *spi)
 	/* with its port set up, the CLP runs (state 2, as iOS plays) */
 	if (cs42l75_poll(cs, 0x02001a, 0x0f, running, 1, 20, &st))
 		dev_warn(dev, "CLP not running (state %02x)\n", st);
+
+	ret = devm_snd_soc_register_component(dev, &cs42l75_component, &cs42l75_dai, 1);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register the codec\n");
 	return 0;
 }
 
