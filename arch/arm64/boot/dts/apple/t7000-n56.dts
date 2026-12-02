@@ -102,3 +102,8 @@
 &wifi0 {
 	brcm,board-type = "apple,barbera";
 };
+
+&battery_info {
+	/* ADT charger charge-limits[0] (0x784 = 1924 mA) */
+	constant-charge-current-max-microamp = <1924000>;
+};
