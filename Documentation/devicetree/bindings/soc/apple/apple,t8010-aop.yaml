@@ -71,6 +71,12 @@ properties:
   power-domains:
     maxItems: 1
 
+  clocks:
+    maxItems: 4
+    description:
+      Clocks the firmware's own peripherals need from its start on, such
+      as the MCLK of a speaker amplifier the firmware brings up itself.
+
   apple,ecid:
     $ref: /schemas/types.yaml#/definitions/uint64
     description:
@@ -106,7 +112,9 @@ properties:
     type: boolean
     description:
       The device has a cellular modem. From the Apple device tree's AOP nub,
-      as iBoot passes it to the A12's firmware (boot argument "bbOn").
+      as iBoot passes it to the A12's and the iPhone 7's (apple,d10-aop)
+      firmware (boot argument "bbOn"). The iPhone 7's firmware serves its
+      loudspeaker amplifiers only when it is set.
 
   apple,pmu-arc-reset:
     type: boolean
@@ -173,7 +181,9 @@ properties:
     description:
       The firmware's audio service. On the A10 and A10X it generates the
       clock of the PDM microphones, which the application processor's PDM
-      controller records from.
+      controller records from. On the A12 it generates the audio codec's
+      24 MHz second master clock and, where the firmware runs a speaker
+      amplifier, switches that amplifier.
     properties:
       compatible:
         oneOf:
@@ -181,9 +191,51 @@ properties:
           - items:
               - const: apple,t8011-aop-audio
               - const: apple,t8010-aop-audio
+          - const: apple,t8020-aop-audio
 
       "#clock-cells":
         const: 0
+
+      "#sound-dai-cells":
+        const: 0
+        description:
+          A12 only. The speaker amplifier the firmware runs, as a DAI.
+
+    required:
+      - compatible
+      - "#clock-cells"
+    additionalProperties: false
+
+  spuapp:
+    type: object
+    description:
+      The iPhone 7 firmware's loudspeaker service ("SPUApp"). It switches
+      the 12 MHz MCLK of the top speaker's amplifier and the Maggie FPGA
+      (clock 0) and the FPGA's enable (clock 1), and drives the bottom
+      speaker's and the Taptic Engine's amplifiers, which sit on the AOP's
+      own I2C bus.
+    properties:
+      compatible:
+        const: apple,t8010-aop-spuapp
+
+      "#clock-cells":
+        const: 1
+
+      apple,btmspk-config:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        minItems: 1
+        maxItems: 64
+        description:
+          The bottom speaker amplifier's configuration, the Apple device
+          tree's SPUApp spkamp-config_btmspk.
+
+      apple,arc-config:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        minItems: 1
+        maxItems: 64
+        description:
+          The Taptic Engine amplifier's configuration, the Apple device
+          tree's SPUApp spkamp-config_arc.
 
     required:
       - compatible

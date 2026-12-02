@@ -5922,6 +5922,22 @@ static const struct apple_z2_chip_info apple_z2_d111_info = {
 	.variant = APPLE_Z2_VARIANT_D111,
 };
 
+/*
+ * The iPhone 7 (D10, D101) runs on its Plus sibling's backend, which its
+ * device tree names as the fallback. The SPI core loads a module by the first
+ * compatible alone, so without entries of their own the driver was never
+ * loaded on these boards and only bound once loaded by hand.
+ */
+static const struct apple_z2_chip_info apple_z2_d10_info = {
+	.name = "iPhone9,1 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_D11,
+};
+
+static const struct apple_z2_chip_info apple_z2_d101_info = {
+	.name = "iPhone9,3 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_D111,
+};
+
 /* The iPhone 8 Plus runs on the D21 backend (apple_z2_d21.h). */
 static const struct apple_z2_chip_info apple_z2_iphone8_plus_info = {
 	.name = "iPhone 8 Plus Touchscreen",
@@ -5949,6 +5965,19 @@ static bool apple_z2_spi_uses_d21_backend(struct spi_device *spi)
 
 static const struct apple_z2_chip_info apple_z2_n61_info = {
 	.name = "iPhone 6 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_N61,
+	.cs_setup_us = 1000,
+	.cs_hold_us = 1000,
+	.cs_inactive_us = 1000,
+};
+
+/*
+ * The N56 shares the N61's generation-1 runtime protocol, its SPI chip
+ * select timings and its calibration addresses; only the panel (and with
+ * it the digitizer) is bigger. Its mtprops personality is C1F5A,1.
+ */
+static const struct apple_z2_chip_info apple_z2_n56_info = {
+	.name = "iPhone 6 Plus Touchscreen",
 	.variant = APPLE_Z2_VARIANT_N61,
 	.cs_setup_us = 1000,
 	.cs_hold_us = 1000,
@@ -6486,10 +6515,13 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
+	{ .compatible = "apple,d10-touchscreen", .data = &apple_z2_d10_info },
+	{ .compatible = "apple,d101-touchscreen", .data = &apple_z2_d101_info },
 	{ .compatible = "apple,d20-touchscreen", .data = &apple_z2_iphone8_global_info },
 	{ .compatible = "apple,d201-touchscreen", .data = &apple_z2_iphone8_gsm_info },
 	{ .compatible = "apple,d21-touchscreen", .data = &apple_z2_iphone8_plus_info },
 	{ .compatible = "apple,n61-touchscreen", .data = &apple_z2_n61_info },
+	{ .compatible = "apple,n56-touchscreen", .data = &apple_z2_n56_info },
 	{ .compatible = "apple,n102-touchscreen", .data = &apple_z2_n102_info },
 	{ .compatible = "apple,n66-touchscreen", .data = &apple_z2_n66_info },
 	{ .compatible = "apple,n69-touchscreen", .data = &apple_z2_n69_info },
@@ -6515,10 +6547,13 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
+	{ .name = "d10-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d10_info },
+	{ .name = "d101-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d101_info },
 	{ .name = "d20-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_global_info },
 	{ .name = "d201-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_gsm_info },
 	{ .name = "d21-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_plus_info },
 	{ .name = "n61-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n61_info },
+	{ .name = "n56-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n56_info },
 	{ .name = "n102-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n102_info },
 	{ .name = "n66-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n66_info },
 	{ .name = "n69-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n69_info },

@@ -158,6 +158,28 @@ static const struct regulator_desc apple_d2186_touch_core = {
 	.disable_val = 0,
 };
 
+/*
+ * Adelyn (iPhone 7): the cameras' rails, enable-only, bit 0 of their LDO or
+ * buck registers. LDO19 the sensors' analog supply, buck9 "2V8_UT_AF",
+ * LDO8 "2V9_NH_AVDD" and LDO18.
+ */
+#define APPLE_ADELYN_CAM_RAIL(_id, _name, _reg)				\
+static const struct regulator_desc apple_adelyn_##_id = {		\
+	.name = _name,							\
+	.ops = &apple_pmic_touch_regulator_ops,				\
+	.type = REGULATOR_VOLTAGE,					\
+	.owner = THIS_MODULE,						\
+	.enable_reg = _reg,						\
+	.enable_mask = 0x01,						\
+	.enable_val = 0x01,						\
+	.disable_val = 0,						\
+}
+
+APPLE_ADELYN_CAM_RAIL(cam_avdd, "adelyn-cam-avdd", 0x31b);
+APPLE_ADELYN_CAM_RAIL(cam_avdd2, "adelyn-cam-avdd2", 0x309);
+APPLE_ADELYN_CAM_RAIL(cam_avdd3, "adelyn-cam-avdd3", 0x311);
+APPLE_ADELYN_CAM_RAIL(cam0, "adelyn-cam0", 0x31a);
+
 static const struct regulator_desc apple_adelyn_touch_core = {
 	.name = "adelyn-touch-core",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -237,6 +259,51 @@ static const struct regulator_desc apple_d2207_touch_analog = {
 	.enable_reg = 0x84,
 	.enable_mask = 0x04,
 	.enable_val = 0x04,
+	.disable_val = 0,
+};
+
+/*
+ * D2207 supplies of the M8 motion coprocessor on the iPad Air 2 (Apple's
+ * /arm-io/uart8/oscar): oscar_power1 pmuL(0x213), LDO index 19, and
+ * oscar_power2 pmuL(0x215), LDO index 21, are enable-only switches at
+ * register 0x85 bits 2 and 5; sensor_power pmuL(0x202), LDO index 2 (LDO3),
+ * is register 0x82 bit 3. iOS 15.8.8's D2207 LDO table (the one above,
+ * 12-byte entries at 0xfffffff005a98774, read by _setLDO at
+ * 0xfffffff006cec138) gives these, and none of the three is one of the
+ * LDOs 14 to 16 that share bits 0 and 1 of 0x84. The ADT functions are
+ * enable-only, so the LDO3 voltage (register 0x318, 2500 mV and up) stays
+ * as iBoot left it. The bits are the D2089's.
+ */
+static const struct regulator_desc apple_d2207_oscar_core = {
+	.name = "d2207-oscar-core",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x04,
+	.enable_val = 0x04,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2207_oscar_io = {
+	.name = "d2207-oscar-io",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2207_oscar_sensors = {
+	.name = "d2207-oscar-sensors",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x82,
+	.enable_mask = 0x08,
+	.enable_val = 0x08,
 	.disable_val = 0,
 };
 
@@ -372,6 +439,22 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 		.data = &apple_d2186_touch_core,
 	},
 	{
+		.compatible = "apple,adelyn-cam-avdd-regulator",
+		.data = &apple_adelyn_cam_avdd,
+	},
+	{
+		.compatible = "apple,adelyn-cam-avdd2-regulator",
+		.data = &apple_adelyn_cam_avdd2,
+	},
+	{
+		.compatible = "apple,adelyn-cam-avdd3-regulator",
+		.data = &apple_adelyn_cam_avdd3,
+	},
+	{
+		.compatible = "apple,adelyn-cam0-regulator",
+		.data = &apple_adelyn_cam0,
+	},
+	{
 		.compatible = "apple,adelyn-touch-core-regulator",
 		.data = &apple_adelyn_touch_core,
 	},
@@ -386,6 +469,18 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2207-touch-analog-regulator",
 		.data = &apple_d2207_touch_analog,
+	},
+	{
+		.compatible = "apple,d2207-oscar-core-regulator",
+		.data = &apple_d2207_oscar_core,
+	},
+	{
+		.compatible = "apple,d2207-oscar-io-regulator",
+		.data = &apple_d2207_oscar_io,
+	},
+	{
+		.compatible = "apple,d2207-oscar-sensors-regulator",
+		.data = &apple_d2207_oscar_sensors,
 	},
 	{
 		.compatible = "apple,acorn-touch-analog-regulator",

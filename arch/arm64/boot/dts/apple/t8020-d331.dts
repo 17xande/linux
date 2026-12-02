@@ -8,10 +8,28 @@
 
 #include "t8020.dtsi"
 #include "t8020-common.dtsi"
+#include "t8020-xs.dtsi"
 #include "t8020-pmic-d2542.dtsi"
 
 / {
 	compatible = "apple,d331", "apple,t8020", "apple,arm-platform";
 	model = "Apple iPhone XS Max (China)";
 	chassis-type = "handset";
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,geniek";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,geniek";
+};
+
+/* Firmware/D331_Multitouch.im4p; the panel's 1242 x 2688 pixels */
+&touchscreen {
+	compatible = "apple,d331-touchscreen", "apple,d221-touchscreen";
+	firmware-name = "apple/d331-touch";
+	touchscreen-size-x = <1242>;
+	touchscreen-size-y = <2688>;
 };

@@ -19,8 +19,10 @@
  * (XSP) on pad 0 / MCA0, with the codec as the clock provider. A plug
  * raises the codec interrupt (or is polled without one); the codec then
  * tells headphones from a headset with a mic, and reports the headset's
- * centre button. The receiver, Apple remote volume keys and runtime
- * power management are not done yet.
+ * centre button. On the iPhone 7 the codec has no headphone jack, and its
+ * receiver output leaves as PDM for the earpiece's amplifier: the "PDMOUT"
+ * pin, which powers only when the board routes it to that amplifier. Apple
+ * remote volume keys and runtime power management are not done yet.
  *
  * The codec's ASP (pad 2) is shared with the CS35L21 loudspeaker that
  * already works on Linux (MCA2 as clock provider). Never set 0x02000b
@@ -88,6 +90,8 @@ struct cs42l71 {
 	struct mutex lock;	/* all SPI access and the state below */
 	unsigned int hp_vol;	/* 0..CS42L71_HP_VOL_MAX, 1 dB steps from -50 dB */
 	bool hp_on;
+	unsigned int rcv_vol;	/* 0..CS42L71_RCV_VOL_MAX, 1 dB steps from -62 dB */
+	bool pdm_on;		/* the receiver's PDM output runs */
 	bool play_on;		/* XSP RX (playback) running */
 	bool cap_on;		/* XSP TX (capture) running */
 	unsigned int mic_vol;	/* 0..CS42L71_MIC_VOL_MAX, 0.5 dB steps from -6 dB */
@@ -142,46 +146,66 @@ static int cs42l71_release_cs(struct cs42l71 *cs)
 }
 
 /*
- * Port bring-up after a cold or soft reset, CS held for the whole
- * sequence: A1 50, 1 ms, poll 90 00 until status has 0x90 (at most
- * 49 x 1 ms), then A1 40. A timeout sends A1 01.
+ * Port bring-up after a cold or soft reset: A1 50, then a 90 00 poll every
+ * 1 ms, all in one SPI message so that the chip select stays asserted from
+ * the first byte to the last, as the port needs. A controller may drop it
+ * between messages even when asked to hold it (the A10's SPI does). The
+ * port is up once a poll's status has 0x90, and A1 40 then goes in a frame
+ * of its own. A timeout sends A1 01.
  */
 static int cs42l71_port_bringup(struct cs42l71 *cs)
 {
-	u8 poll_tx[2] = { CS42L71_OP_POLL, 0 };
-	u8 poll_rx[2];
+	struct spi_transfer *t;
+	struct spi_message m;
+	u8 *buf, st = 0;
 	int i, ret;
 
-	spi_bus_lock(cs->spi->controller);
-
-	ret = cs42l71_port_cmd(cs, CS42L71_PORT_BRINGUP, true);
-	if (ret)
-		goto abort;
-	fsleep(1000);
-
-	for (i = 0; i < CS42L71_BRINGUP_POLLS; i++) {
-		memset(poll_rx, 0, sizeof(poll_rx));
-		ret = cs42l71_xfer(cs, poll_tx, poll_rx, 2, true);
-		if (ret)
-			goto abort;
-		if ((poll_rx[1] & CS42L71_ST_SPI_READY) == CS42L71_ST_SPI_READY) {
-			ret = cs42l71_port_cmd(cs, CS42L71_PORT_RUN, false);
-			spi_bus_unlock(cs->spi->controller);
-			return ret;
-		}
-		fsleep(1000);
+	t = kcalloc(CS42L71_BRINGUP_POLLS + 1, sizeof(*t), GFP_KERNEL);
+	buf = kzalloc(2 + 4 * CS42L71_BRINGUP_POLLS, GFP_KERNEL);
+	if (!t || !buf) {
+		ret = -ENOMEM;
+		goto out_free;
 	}
 
-	dev_err(cs->dev,
-		"SPIv2 port not ready (status %#x, want bits 7+4)\n",
-		poll_rx[1]);
-	cs42l71_port_cmd(cs, CS42L71_PORT_ABORT, false);
-	spi_bus_unlock(cs->spi->controller);
-	return -ETIMEDOUT;
+	buf[0] = CS42L71_OP_PORT;
+	buf[1] = CS42L71_PORT_BRINGUP;
+	t[0].tx_buf = buf;
+	t[0].len = 2;
+	t[0].delay.value = 1000;
+	t[0].delay.unit = SPI_DELAY_UNIT_USECS;
+	for (i = 0; i < CS42L71_BRINGUP_POLLS; i++) {
+		u8 *p = buf + 2 + 4 * i;
 
+		p[0] = CS42L71_OP_POLL;
+		t[i + 1].tx_buf = p;
+		t[i + 1].rx_buf = p + 2;
+		t[i + 1].len = 2;
+		t[i + 1].delay.value = 1000;
+		t[i + 1].delay.unit = SPI_DELAY_UNIT_USECS;
+	}
+
+	spi_bus_lock(cs->spi->controller);
+	spi_message_init_with_transfers(&m, t, CS42L71_BRINGUP_POLLS + 1);
+	ret = spi_sync_locked(cs->spi, &m);
+	if (ret)
+		goto abort;
+
+	for (i = 0; i < CS42L71_BRINGUP_POLLS; i++) {
+		st = buf[2 + 4 * i + 3];
+		if ((st & CS42L71_ST_SPI_READY) == CS42L71_ST_SPI_READY) {
+			ret = cs42l71_port_cmd(cs, CS42L71_PORT_RUN, false);
+			goto out_unlock;
+		}
+	}
+	dev_err(cs->dev, "SPIv2 port not ready (status %#x, want bits 7+4)\n", st);
+	ret = -ETIMEDOUT;
 abort:
 	cs42l71_port_cmd(cs, CS42L71_PORT_ABORT, false);
+out_unlock:
 	spi_bus_unlock(cs->spi->controller);
+out_free:
+	kfree(t);
+	kfree(buf);
 	return ret;
 }
 
@@ -573,6 +597,83 @@ static void cs42l71_hp_off(struct cs42l71 *cs)
 	cs->hp_on = false;
 }
 
+/*
+ * The receiver output of the iPhone 7: the DAC's data leaves as PDM for the
+ * earpiece's amplifier, with iOS's values. The headphone driver stays down,
+ * DAC-A sets the level together with the PDM path's gain, and DAC-B stays at
+ * -62 dB.
+ */
+#define CS42L71_RCV_VOL_MAX	62
+#define CS42L71_RCV_VOL_DEFAULT	56	/* -6 dB */
+
+static int cs42l71_rcv_vol_apply(struct cs42l71 *cs)
+{
+	unsigned int v = cs->rcv_vol;
+	int ret;
+
+	ret = cs42l71_update8(cs, 0xa0000c, 0xff, (2 * v - 0x7c) & 0xff);
+	if (!ret)
+		ret = cs42l71_update8(cs, 0x300000, 0x3f, CS42L71_RCV_VOL_MAX - v);
+	return ret;
+}
+
+static int cs42l71_pdm_on(struct cs42l71 *cs)
+{
+	static const struct cs42l71_upd on[] = {
+		{ 0x200003, 0x7f, 0x40 },
+		{ 0x200004, 0x7f, 0x40 },
+		{ 0x010001, 0x02, 0x02 },	/* headphone driver down */
+		{ 0x010001, 0x20, 0x00 },	/* PDM output up */
+		{ 0x010007, 0x01, 0x00 },	/* DAC up */
+	};
+	int ret;
+
+	ret = cs42l71_run_seq(cs, on, ARRAY_SIZE(on));
+	if (!ret)
+		ret = cs42l71_rcv_vol_apply(cs);
+	if (!ret)
+		ret = cs42l71_update8(cs, 0x010001, 0x08, 0x00);
+	if (ret)
+		return ret;
+	msleep(33);
+	ret = cs42l71_update8(cs, 0x300002, 0x3f, 0x3e);
+	if (!ret)
+		cs->pdm_on = true;
+	return ret;
+}
+
+static void cs42l71_pdm_off(struct cs42l71 *cs)
+{
+	static const struct cs42l71_upd off[] = {
+		{ 0x300000, 0x3f, 0x3f },
+		{ 0x300002, 0x3f, 0x3f },
+		{ 0x010007, 0x01, 0x01 },
+		{ 0x010001, 0x0e, 0x0e },
+		{ 0x010001, 0x20, 0x20 },	/* PDM output down */
+	};
+
+	cs42l71_run_seq(cs, off, ARRAY_SIZE(off));
+	cs->pdm_on = false;
+}
+
+static int cs42l71_pdm_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc,
+			     int event)
+{
+	struct cs42l71 *cs = snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+	int ret = 0;
+
+	mutex_lock(&cs->lock);
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		if (cs->hp_on)
+			cs42l71_hp_off(cs);
+		ret = cs42l71_pdm_on(cs);
+	} else if (cs->pdm_on) {
+		cs42l71_pdm_off(cs);
+	}
+	mutex_unlock(&cs->lock);
+	return ret;
+}
+
 /* XSP clocks for @rate, with RX and TX powered down (bd67d8 order) */
 static int cs42l71_xsp_clocks(struct cs42l71 *cs, unsigned int rate)
 {
@@ -865,7 +966,8 @@ static int cs42l71_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	int ret = 0;
 
 	mutex_lock(&cs->lock);
-	if (!mute && !cs->hp_on)
+	/* the receiver's PDM output, if it runs, came up before the unmute */
+	if (!mute && !cs->hp_on && !cs->pdm_on)
 		ret = cs42l71_hp_on(cs);
 	else if (mute && cs->hp_on)
 		cs42l71_hp_off(cs);
@@ -1045,6 +1147,51 @@ static int cs42l71_mic_src_put(struct snd_kcontrol *kcontrol,
 	return changed;
 }
 
+static const DECLARE_TLV_DB_SCALE(cs42l71_rcv_tlv, -100 * CS42L71_RCV_VOL_MAX, 100, 0);
+
+static int cs42l71_rcv_vol_info(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = CS42L71_RCV_VOL_MAX;
+	return 0;
+}
+
+static int cs42l71_rcv_vol_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cs42l71 *cs = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] = cs->rcv_vol;
+	return 0;
+}
+
+static int cs42l71_rcv_vol_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cs42l71 *cs = snd_soc_component_get_drvdata(c);
+	long v = ucontrol->value.integer.value[0];
+	int ret = 0;
+
+	if (v < 0 || v > CS42L71_RCV_VOL_MAX)
+		return -EINVAL;
+
+	mutex_lock(&cs->lock);
+	if (v == cs->rcv_vol) {
+		mutex_unlock(&cs->lock);
+		return 0;
+	}
+	cs->rcv_vol = v;
+	if (cs->pdm_on)
+		ret = cs42l71_rcv_vol_apply(cs);
+	mutex_unlock(&cs->lock);
+	return ret ?: 1;
+}
+
 static const struct snd_kcontrol_new cs42l71_controls[] = {
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -1065,6 +1212,16 @@ static const struct snd_kcontrol_new cs42l71_controls[] = {
 	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Receiver Playback Volume",
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
+			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+		.info = cs42l71_rcv_vol_info,
+		.get = cs42l71_rcv_vol_get,
+		.put = cs42l71_rcv_vol_put,
+		.tlv.p = cs42l71_rcv_tlv,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.name = "Headset Mic Capture Volume",
 		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
 			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
@@ -1079,6 +1236,15 @@ static const struct snd_kcontrol_new cs42l71_controls[] = {
 static const struct snd_soc_dapm_widget cs42l71_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("Headphone"),
 	SND_SOC_DAPM_INPUT("Headset Mic"),
+	SND_SOC_DAPM_AIF_IN("XSP RX", "XSP Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_OUT_DRV_E("PDM", SND_SOC_NOPM, 0, 0, NULL, 0, cs42l71_pdm_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("PDMOUT"),
+};
+
+static const struct snd_soc_dapm_route cs42l71_routes[] = {
+	{ "PDM", NULL, "XSP RX" },
+	{ "PDMOUT", NULL, "PDM" },
 };
 
 static struct snd_soc_jack_pin cs42l71_jack_pins[] = {
@@ -1467,6 +1633,13 @@ static int cs42l71_component_probe(struct snd_soc_component *component)
 		return ret;
 	snd_jack_set_key(cs->jack.jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
 
+	/*
+	 * Routed to an amplifier's input, PDMOUT is no endpoint of its own and
+	 * this does not matter. Left unrouted, it keeps playback off the PDM
+	 * output.
+	 */
+	snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), "PDMOUT");
+
 	cs->jack_state = -1;
 	INIT_DELAYED_WORK(&cs->jack_work, cs42l71_jack_work);
 	cs->dbg_redetect = debugfs_create_file("cs42l71-redetect", 0200, NULL,
@@ -1532,6 +1705,8 @@ static const struct snd_soc_component_driver cs42l71_component = {
 	.num_controls = ARRAY_SIZE(cs42l71_controls),
 	.dapm_widgets = cs42l71_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(cs42l71_widgets),
+	.dapm_routes = cs42l71_routes,
+	.num_dapm_routes = ARRAY_SIZE(cs42l71_routes),
 	.endianness = 1,
 };
 
@@ -1629,6 +1804,7 @@ static int cs42l71_probe(struct spi_device *spi)
 				    cs42l71_jack_regs_show);
 
 	cs->hp_vol = CS42L71_HP_VOL_DEFAULT;
+	cs->rcv_vol = CS42L71_RCV_VOL_DEFAULT;
 	cs->mic_vol = CS42L71_MIC_VOL_DEFAULT;
 	cs->mic_src = CS42L71_SRC_AUTO;
 	cs->cap_mic = -1;
@@ -1643,11 +1819,19 @@ static const struct of_device_id cs42l71_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, cs42l71_of_match);
 
+/* The SPI core reports the device as spi:cs42l71, so autoloading needs this. */
+static const struct spi_device_id cs42l71_spi_ids[] = {
+	{ "cs42l71" },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, cs42l71_spi_ids);
+
 static struct spi_driver cs42l71_driver = {
 	.driver = {
 		.name = "cs42l71",
 		.of_match_table = cs42l71_of_match,
 	},
+	.id_table = cs42l71_spi_ids,
 	.probe = cs42l71_probe,
 };
 module_spi_driver(cs42l71_driver);
