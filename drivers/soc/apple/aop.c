@@ -36,7 +36,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/soc/apple/rtkit.h>
-#include <linux/string.h>
+#include <linux/string_helpers.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -282,6 +282,8 @@ struct apple_aop_hw {
 	bool timebase_bootarg;
 	/* alig, bbOn, pARC: from the AOP nub, as iBoot passes them */
 	bool board_bootargs;
+	/* Only the bbOn boot argument, from "apple,has-baseband" */
+	bool baseband_bootarg;
 	/* CpAd, WrAd and nCal, as iBoot passes them to an ASCWrapV2 coprocessor */
 	bool ascv2_bootargs;
 	/* Offset of the image header's "uuid" magic */
@@ -703,6 +705,11 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 				      &baseband_le, sizeof(baseband_le));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PARC, &arc, sizeof(arc));
 	}
+	if (aop->hw->baseband_bootarg) {
+		baseband_le = cpu_to_le32(of_property_read_bool(np, "apple,has-baseband"));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_BBON,
+				      &baseband_le, sizeof(baseband_le));
+	}
 	if (aop->hw->ascv2_bootargs) {
 		coproc_le = cpu_to_le64(aop->control_base - APPLE_AOP_ASCV2_RVBAR_OFFSET);
 		wrapper_le = cpu_to_le64(aop->akf_base);
@@ -815,11 +822,15 @@ static void apple_aop_register_service(struct work_struct *work)
 	char name[32];
 
 	np = of_get_child_by_name(aop->dev->of_node, rw->service.name);
-	/* Device tree node names use '-' where a firmware may use '_'. */
-	if (!np && strchr(rw->service.name, '_')) {
-		strscpy(name, rw->service.name, sizeof(name));
+	/*
+	 * Device tree node names are lowercase and use '-' where a firmware
+	 * may use capitals or '_' (the iPhone 7's "SPUApp" is node "spuapp").
+	 */
+	if (!np) {
+		string_lower(name, rw->service.name);
 		strreplace(name, '_', '-');
-		np = of_get_child_by_name(aop->dev->of_node, name);
+		if (strcmp(name, rw->service.name))
+			np = of_get_child_by_name(aop->dev->of_node, name);
 	}
 	if (!np || !of_device_is_available(np))
 		goto out;
@@ -1179,8 +1190,9 @@ static int apple_aop_send_epic(struct apple_aop_ep *ep, u32 channel, u16 subtype
 	return apple_aop_send(ep, AFK_OPC_SEND, FIELD_PREP(AFK_MSG_WPTR, wptr));
 }
 
-int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const void *data,
-		   size_t len, void *reply, size_t reply_len)
+int apple_aop_call_status(const struct apple_aop_service *service, u16 subtype,
+			  const void *data, size_t len, void *reply, size_t reply_len,
+			  u32 *status)
 {
 	struct apple_aop_ep *ep = apple_aop_ep(service->aop, service->endpoint);
 	struct apple_aop_call call = {
@@ -1217,7 +1229,21 @@ int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const v
 		mutex_unlock(&ep->lock);
 	}
 
-	return call.retcode > INT_MAX ? -EIO : call.retcode;
+	*status = call.retcode;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_aop_call_status);
+
+int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const void *data,
+		   size_t len, void *reply, size_t reply_len)
+{
+	u32 status;
+	int ret;
+
+	ret = apple_aop_call_status(service, subtype, data, len, reply, reply_len, &status);
+	if (ret)
+		return ret;
+	return status > INT_MAX ? -EIO : status;
 }
 EXPORT_SYMBOL_GPL(apple_aop_call);
 
@@ -1512,12 +1538,14 @@ static const struct apple_aop_hw apple_aop_t8011_hw = {
 
 /*
  * The iPhone 7 and 7 Plus share one firmware (t8010aop), which tells the
- * boards apart by the AOP target, as iOS passes it (4 on the D101).
+ * boards apart by the AOP target, as iOS passes it (4 on the D101). It
+ * serves the loudspeaker amplifiers only when bbOn says there is a baseband.
  */
 static const struct apple_aop_hw apple_aop_d10_hw = {
 	.header = 0x20,
 	.nonce = true,
 	.target_bootarg = true,
+	.baseband_bootarg = true,
 };
 
 /*
