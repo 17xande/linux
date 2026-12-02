@@ -60,6 +60,7 @@
 		hv-supply = <&touch_hv>;
 		clocks = <&touchclk>;
 		firmware-name = "apple/dfrmtfw-d20-c1f5d-3.bin";
+		apple,firmware-prefix = "apple/dfrmtfw-d20";
 		touchscreen-size-x = <750>;
 		touchscreen-size-y = <1334>;
 	};
