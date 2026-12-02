@@ -821,6 +821,22 @@ config SND_SOC_CS35L26
 	  The boosted speaker amplifier of the iPhone 7's top speaker, which
 	  is also its earpiece.
 
+config SND_SOC_CS42L75
+	tristate "Cirrus Logic CS42L75 codec"
+	depends on SPI_MASTER && OF && COMMON_CLK
+	help
+	  The audio codec of the iPhone XR, between the SoC and its speaker
+	  amplifiers: it loads its speaker protection firmware and starts
+	  the speaker path.
+
+config SND_SOC_CS35L27
+	tristate "Cirrus Logic CS35L27 speaker amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  The boosted class-D speaker amplifier of the iPhone XR's top
+	  speaker, driven with Apple's power-on sequence.
+
 config SND_SOC_CS35L33
 	tristate "Cirrus Logic CS35L33 CODEC"
 	depends on I2C
