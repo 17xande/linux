@@ -189,6 +189,21 @@
 			status = "disabled";
 		};
 
+		mca0: mca@20a0a0000 {
+			compatible = "apple,t8010-mca";
+			reg = <0x2 0x0a0a0000 0x0 0x4000>,
+			      <0x2 0x0a002000 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupts = <AIC_IRQ 227 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca0>;
+			dmas = <&sio 0x28>, <&sio 0x29>;
+			dma-names = "tx", "rx";
+			#clock-cells = <0>;
+			clock-output-names = "mca0-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
 		mca2: mca@20a0a8000 {
 			compatible = "apple,t8010-mca";
 			reg = <0x2 0x0a0a8000 0x0 0x4000>,
@@ -451,6 +466,46 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The JPEG codec: two identical cores, each with a DART of its
+		 * own. The PMGR has one power state for both and their DARTs.
+		 */
+		dart_jpeg0: iommu@207b04000 {
+			compatible = "apple,t8010-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b04000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+		};
+
+		jpeg0: jpeg@207b00000 {
+			compatible = "apple,t8010-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 196 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg0 0>;
+		};
+
+		dart_jpeg1: iommu@207b0c000 {
+			compatible = "apple,t8010-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b0c000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 200 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+		};
+
+		jpeg1: jpeg@207b08000 {
+			compatible = "apple,t8010-jpeg";
+			reg = <0x2 0x07b08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 199 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg1 0>;
+		};
+
 		sio: dma-controller@20ae00000 {
 			compatible = "apple,t8010-sio";
 			reg = <0x2 0x0ae00000 0x0 0x10000>,
@@ -465,6 +520,18 @@
 			firmware-name = "apple/t8010-smartio.bin";
 			dma-channels = <64>;
 			#dma-cells = <1>;
+			status = "disabled";
+		};
+
+		spi1: spi@20a084000 {
+			compatible = "apple,t8010-spi", "apple,spi";
+			reg = <0x2 0x0a084000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 215 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 			status = "disabled";
 		};
 
