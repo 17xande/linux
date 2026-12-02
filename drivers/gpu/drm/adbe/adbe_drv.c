@@ -72,6 +72,7 @@
 #include <linux/iopoll.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -222,7 +223,8 @@
 #define ADBE_PANEL_BL_MS	193
 #define ADBE_PANEL_HPD_WAIT_US	(500 * USEC_PER_MSEC)
 #define ADBE_PANEL_AUX_WAIT_US	(500 * USEC_PER_MSEC)
-#define ADBE_PANEL_TRIES	3
+/* Some panels (iPad 6) need several power cycles to wake, as on iPadOS. */
+#define ADBE_PANEL_TRIES	10
 /* Fast training: each pattern for at least 500 us. */
 #define ADBE_TPS_US		1000
 /* DPCD 0x100..0x10a: the link the boot loader trained, replayed on wake. */
@@ -391,6 +393,9 @@ struct adbe {
 	ktime_t panel_off_at;
 	u8 dpcd_caps[DP_RECEIVER_CAP_SIZE];
 	u8 link_cfg[ADBE_LINK_CFG_LEN];
+	struct mutex panel_lock;
+	struct delayed_work panel_work;
+	unsigned int panel_attach_tries;
 };
 
 static struct adbe *to_adbe(struct drm_device *drm)
@@ -2258,8 +2263,11 @@ static int adbe_pm_notify(struct notifier_block *nb, unsigned long action,
 {
 	struct adbe *adbe = container_of(nb, struct adbe, pm_nb);
 
-	if (action == PM_SUSPEND_PREPARE)
+	if (action == PM_SUSPEND_PREPARE) {
+		mutex_lock(&adbe->panel_lock);
 		adbe_panel_attach(adbe);
+		mutex_unlock(&adbe->panel_lock);
+	}
 
 	return NOTIFY_DONE;
 }
@@ -2324,10 +2332,12 @@ static void adbe_panel_off(struct adbe *adbe)
 	if (!adbe->dp || pm_suspend_target_state == PM_SUSPEND_ON)
 		return;
 
+	mutex_lock(&adbe->panel_lock);
 	why = adbe->panel_ready ? adbe_panel_gate(adbe) :
 				  "supply or backlight not found yet";
 	if (why) {
 		dev_dbg(dev, "panel stays on in sleep: %s\n", why);
+		mutex_unlock(&adbe->panel_lock);
 		return;
 	}
 
@@ -2335,11 +2345,13 @@ static void adbe_panel_off(struct adbe *adbe)
 	if (gpiod_get_value_cansleep(adbe->lcd_ldo) != 0) {
 		gpiod_set_value_cansleep(adbe->lcd_ldo, 1);
 		dev_warn(dev, "lcd_ldo did not switch off: panel stays on in sleep\n");
+		mutex_unlock(&adbe->panel_lock);
 		return;
 	}
 	drm_dp_dpcd_set_powered(&adbe->aux, false);
 	adbe->panel_off = true;
 	adbe->panel_off_at = ktime_get_boottime();
+	mutex_unlock(&adbe->panel_lock);
 }
 
 /* Supply on, wait for the sink, train. Returns 0 once the link reads trained. */
@@ -2379,13 +2391,40 @@ static int adbe_panel_power_up(struct adbe *adbe, ktime_t *on_at)
 		dev_err(dev, "eDP sink does not answer AUX: %d\n", err);
 		return err;
 	}
-	if (memcmp(caps, adbe->dpcd_caps, sizeof(caps))) {
+	if (!adbe->dpcd_caps[DP_DPCD_REV]) {
+		u8 lanes = caps[DP_MAX_LANE_COUNT] & DP_LANE_COUNT_MASK;
+		u8 rate = caps[DP_MAX_LINK_RATE];
+
+		if (!lanes || lanes > 4 || !rate) {
+			dev_err(dev, "eDP receiver capabilities invalid: %*ph\n",
+				(int)sizeof(caps), caps);
+			return -EIO;
+		}
+		memcpy(adbe->dpcd_caps, caps, sizeof(caps));
+		memset(adbe->link_cfg, 0, sizeof(adbe->link_cfg));
+		adbe->link_cfg[0] = min_t(u8, rate, DP_LINK_BW_1_62);
+		adbe->link_cfg[DP_LANE_COUNT_SET - DP_LINK_BW_SET] = lanes |
+			(caps[DP_MAX_LANE_COUNT] & DP_ENHANCED_FRAME_CAP ?
+			 DP_LANE_COUNT_ENHANCED_FRAME_EN : 0);
+		adbe->link_cfg[DP_EDP_CONFIGURATION_SET - DP_LINK_BW_SET] =
+			adbe_source_assr(adbe);
+		dev_info(dev, "eDP cold recovery: caps %*ph rate=%#x lanes=%u assr=%#x\n",
+			 (int)sizeof(caps), caps, adbe->link_cfg[0], lanes,
+			 adbe->link_cfg[DP_EDP_CONFIGURATION_SET - DP_LINK_BW_SET]);
+	} else if (memcmp(caps, adbe->dpcd_caps, sizeof(caps))) {
 		dev_err(dev, "eDP receiver capabilities %*ph differ from before sleep\n",
 			(int)sizeof(caps), caps);
 		return -EIO;
 	}
 
 	ret = adbe_link_train(adbe);
+	if (ret && adbe->dpcd_caps[DP_MAX_LINK_RATE] >= DP_LINK_BW_2_7 &&
+	    adbe->link_cfg[0] == DP_LINK_BW_1_62) {
+		adbe->link_cfg[0] = DP_LINK_BW_2_7;
+		ret = adbe_link_train(adbe);
+		if (ret)
+			adbe->link_cfg[0] = DP_LINK_BW_1_62;
+	}
 	if (ret)
 		ret = adbe_link_train(adbe);
 
@@ -2398,25 +2437,33 @@ static int adbe_panel_power_up(struct adbe *adbe, ktime_t *on_at)
  * the supply off again and retries; after the last one the backlight is held
  * off, so the panel is never lit without a trained link.
  */
-static void adbe_panel_on(struct adbe *adbe)
+static void adbe_panel_on_locked(struct adbe *adbe)
 {
 	struct device *dev = adbe->drm.dev;
 	ktime_t on_at = ktime_get();
 	s64 lit_ms;
-	int tries, ret = -EIO;
+	unsigned int max_tries = ADBE_PANEL_TRIES;
+	unsigned int tries;
+	int ret = -EIO;
 
 	if (!adbe->panel_off && !adbe->panel_lost)
 		return;
 
-	for (tries = 0; tries < ADBE_PANEL_TRIES; tries++) {
+	for (tries = 0; tries < max_tries; tries++) {
 		if (tries || (!adbe->panel_off && adbe->panel_lost)) {
 			gpiod_set_value_cansleep(adbe->lcd_ldo, 0);
 			drm_dp_dpcd_set_powered(&adbe->aux, false);
 			adbe->panel_off_at = ktime_get_boottime();
 		}
 		ret = adbe_panel_power_up(adbe, &on_at);
-		if (!ret)
+		if (!ret) {
+			if (tries)
+				dev_info(dev, "eDP panel woke on attempt %u/%u\n",
+					 tries + 1, max_tries);
 			break;
+		}
+		dev_warn(dev, "eDP panel wake attempt %u/%u failed (%d)\n",
+			 tries + 1, max_tries, ret);
 	}
 	adbe->panel_off = false;
 
@@ -2429,8 +2476,8 @@ static void adbe_panel_on(struct adbe *adbe)
 			backlight_disable(adbe->backlight);
 			adbe->bl_held = true;
 		}
-		dev_err(dev, "eDP panel did not come back after %d attempts: backlight held off\n",
-			ADBE_PANEL_TRIES);
+		dev_err(dev, "eDP panel did not come back after %u attempts: backlight held off\n",
+			max_tries);
 		return;
 	}
 
@@ -2441,8 +2488,79 @@ static void adbe_panel_on(struct adbe *adbe)
 	if (adbe->bl_held) {
 		backlight_enable(adbe->backlight);
 		adbe->bl_held = false;
+	} else if (adbe->backlight) {
+		backlight_update_status(adbe->backlight);
 	}
 	adbe->panel_lost = false;
+}
+
+static void adbe_panel_on(struct adbe *adbe)
+{
+	mutex_lock(&adbe->panel_lock);
+	adbe_panel_on_locked(adbe);
+	mutex_unlock(&adbe->panel_lock);
+}
+
+/*
+ * Whether the panel is dark at boot: its supply is off, or the sink reports
+ * no trained link. A lit panel that only fails the sleep gate (a sink that
+ * needs handshake training, an ASSR mismatch) is left alone, as before.
+ */
+static bool adbe_panel_dark(struct adbe *adbe)
+{
+	u8 cfg[ADBE_LINK_CFG_LEN], status[DP_LINK_STATUS_SIZE];
+	unsigned int lanes;
+
+	if (gpiod_get_value_cansleep(adbe->lcd_ldo) != 1)
+		return true;
+	if (drm_dp_dpcd_read_data(&adbe->aux, DP_LINK_BW_SET, cfg, sizeof(cfg)))
+		return true;
+	lanes = cfg[DP_LANE_COUNT_SET - DP_LINK_BW_SET] & DP_LANE_COUNT_MASK;
+	if (!cfg[0] || !lanes || lanes > 4)
+		return true;
+	if (drm_dp_dpcd_read_link_status(&adbe->aux, status))
+		return true;
+	return !drm_dp_clock_recovery_ok(status, lanes) ||
+	       !drm_dp_channel_eq_ok(status, lanes);
+}
+
+static void adbe_panel_boot_work(struct work_struct *work)
+{
+	struct adbe *adbe = container_of(to_delayed_work(work), struct adbe,
+					 panel_work);
+	struct device *dev = adbe->drm.dev;
+	const char *why;
+
+	mutex_lock(&adbe->panel_lock);
+	adbe_panel_attach(adbe);
+	if (!adbe->panel_ready) {
+		if (adbe->dp && ++adbe->panel_attach_tries < 20)
+			schedule_delayed_work(&adbe->panel_work,
+					      msecs_to_jiffies(500));
+		mutex_unlock(&adbe->panel_lock);
+		return;
+	}
+
+	why = adbe_panel_gate(adbe);
+	if (!why) {
+		dev_info(dev, "eDP panel live at boot (rate=%#x lanes=%u)\n",
+			 adbe->link_cfg[0], adbe_link_lanes(adbe));
+		mutex_unlock(&adbe->panel_lock);
+		return;
+	}
+
+	if (!adbe_panel_dark(adbe)) {
+		dev_dbg(dev, "eDP panel lit at boot, panel stays on in sleep: %s\n",
+			why);
+		mutex_unlock(&adbe->panel_lock);
+		return;
+	}
+
+	dev_warn(dev, "eDP panel not trained at boot (%s): retrying power-up\n",
+		 why);
+	adbe->panel_lost = true;
+	adbe_panel_on_locked(adbe);
+	mutex_unlock(&adbe->panel_lock);
 }
 
 /*
@@ -2489,6 +2607,8 @@ static int adbe_probe(struct platform_device *pdev)
 	timer_setup(&adbe->flip_timer, adbe_flip_timeout, 0);
 	spin_lock_init(&adbe->hold_lock);
 	INIT_DELAYED_WORK(&adbe->hold_work, adbe_hold_work);
+	mutex_init(&adbe->panel_lock);
+	INIT_DELAYED_WORK(&adbe->panel_work, adbe_panel_boot_work);
 
 	adbe->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(adbe->regs))
@@ -2601,6 +2721,9 @@ static int adbe_probe(struct platform_device *pdev)
 		if (ret) {
 			dev_warn(dev, "panel stays on in sleep: %d\n", ret);
 			adbe->dp = NULL;
+		} else {
+			schedule_delayed_work(&adbe->panel_work,
+					      msecs_to_jiffies(1500));
 		}
 	}
 
@@ -2619,6 +2742,7 @@ static void adbe_remove(struct platform_device *pdev)
 {
 	struct adbe *adbe = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&adbe->panel_work);
 	drm_dev_unplug(&adbe->drm);
 	drm_atomic_helper_shutdown(&adbe->drm);
 	timer_delete_sync(&adbe->flip_timer);
@@ -2632,6 +2756,7 @@ static void adbe_shutdown(struct platform_device *pdev)
 {
 	struct adbe *adbe = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&adbe->panel_work);
 	drm_atomic_helper_shutdown(&adbe->drm);
 	if (adbe->scanout) {
 		timer_delete_sync(&adbe->flip_timer);
