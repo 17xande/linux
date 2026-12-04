@@ -230,7 +230,10 @@ static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
 	.downdifferential = 10,
 };
 
-/* The GPU's OPP table, if the bootloader filled one: its fastest state */
+/*
+ * The GPU's OPP table, if the bootloader filled one: its fastest state,
+ * unless the chip stays in a fixed one (&pvr_apple_chip.fixed_perf_state)
+ */
 static void pvr_apple_opp_init(struct pvr_apple *apple)
 {
 	struct device *dev = apple_dev(apple);
@@ -239,6 +242,8 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 
 	apple->perf_state_max = apple->chip->perf_state_max;
 	if (devm_pm_opp_of_add_table(dev) || dev_pm_opp_get_opp_count(dev) <= 0)
+		return;
+	if (apple->chip->fixed_perf_state)
 		return;
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);
 	if (IS_ERR(opp))
@@ -266,7 +271,8 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	unsigned long freq = ULONG_MAX;
 	struct dev_pm_opp *opp;
 
-	if (apple->devfreq || pvr_apple_perf_state || dev_pm_opp_get_opp_count(dev) <= 0)
+	if (apple->devfreq || apple->chip->fixed_perf_state || pvr_apple_perf_state ||
+	    dev_pm_opp_get_opp_count(dev) <= 0)
 		return;
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);
 	if (IS_ERR(opp))
@@ -407,6 +413,12 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	if (IS_ERR(apple->fender))
 		return PTR_ERR(apple->fender);
 
+	/*
+	 * Before init, which may read the chip's rows from it, and before
+	 * powering on: power_on() requests the fastest state.
+	 */
+	pvr_apple_opp_init(apple);
+
 	err = apple->chip->init(apple);
 	if (err)
 		return err;
@@ -420,9 +432,6 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	err = devm_add_action(dev, pvr_apple_stop_firmware, apple);
 	if (err)
 		return err;
-
-	/* Before powering on: power_on() requests the fastest state */
-	pvr_apple_opp_init(apple);
 
 	/*
 	 * Each runtime resume boots the firmware again: idle for longer than
