@@ -4683,11 +4683,11 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 				if (apple_z2_is_k1(z2))
 					msleep(100);
 				error = apple_z2_read_device_info_locked(z2);
-				/* J71b: stay masked until its first reports are read. */
-				if (apple_z2_is_j71b(z2) || apple_z2_is_k1(z2))
-					z2->upload_irq_masked = true;
-				else
-					apple_z2_irq_on(z2);
+				/*
+				 * Stay masked until the controller is woken
+				 * (iPads) or its first reports are read (K1).
+				 */
+				z2->upload_irq_masked = true;
 				if (error)
 					return error;
 			}
@@ -4794,22 +4794,21 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		return 0;
 
 	/*
-	 * J71b: the interrupt stays masked until the controller has been
-	 * woken. Touches before that are not delivered as frames: every data
-	 * phase answers with another header, and after the wake the
-	 * controller stopped interrupting for good. On a wake from sleep the
-	 * screen is lit while this runs, so the first taps come here. With
-	 * the level interrupt masked they wait in the controller instead.
+	 * The interrupt stays masked until the controller has been woken.
+	 * On a wake from sleep the screen is lit while this runs, so the
+	 * first taps come here. On the J71b, touches read before the wake
+	 * were not delivered as frames: every data phase answered with
+	 * another header, and after the wake the controller stopped
+	 * interrupting for good. The iPad 7 shows the same dead touch after
+	 * resume, and the iPad 8 shares its boot sequence. Masked, the touches
+	 * wait in the controller instead; an edge seen meanwhile is replayed
+	 * when the interrupt is enabled.
 	 * The J71b takes the wake command at once; the J172 sequence waits.
 	 */
 	if (!apple_z2_is_j71b(z2))
 		msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
-	if (!error && apple_z2_is_j71b(z2) && z2->upload_irq_masked) {
-		z2->upload_irq_masked = false;
-		apple_z2_irq_on(z2);
-	}
 	if (!error && apple_z2_is_j171a(z2)) {
 		/*
 		 * Control replies can still be queued at the handoff, and an
@@ -4818,6 +4817,10 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		z2->runtime_resync = true;
 		z2->booted = true;
 		error = apple_z2_read_packet(z2);
+	}
+	if (!error && z2->upload_irq_masked) {
+		z2->upload_irq_masked = false;
+		apple_z2_irq_on(z2);
 	}
 	mutex_unlock(&z2->io_lock);
 	return error;
@@ -6008,6 +6011,19 @@ static const struct apple_z2_chip_info apple_z2_iphone8_gsm_info = {
 	.variant = APPLE_Z2_VARIANT_D201,
 };
 
+/*
+ * The iPhone SE (2nd generation) has the iPhone 8's controller generation
+ * (ADT hid-merge-personality C1F5D,5 next to the iPhone 8's C1F5D,3 and ,4;
+ * its MTFW speaks Z2) and its supplies: Chestnut function-power_ana and the
+ * SMC's rBK3 function-power_ldo with the same code. Its ADT names the SPI
+ * transport hid-transport,spi where the iPhone 8's is hid-transport,k1; it
+ * runs on the iPhone 8 backend until a device shows what that changes.
+ */
+static const struct apple_z2_chip_info apple_z2_d79_info = {
+	.name = "iPhone12,8 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_D20,
+};
+
 static bool apple_z2_spi_uses_d21_backend(struct spi_device *spi)
 {
 	const struct apple_z2_chip_info *info = spi_get_device_match_data(spi);
@@ -6592,6 +6608,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,d101-touchscreen", .data = &apple_z2_d101_info },
 	{ .compatible = "apple,d20-touchscreen", .data = &apple_z2_iphone8_global_info },
 	{ .compatible = "apple,d201-touchscreen", .data = &apple_z2_iphone8_gsm_info },
+	{ .compatible = "apple,d79-touchscreen", .data = &apple_z2_d79_info },
 	{ .compatible = "apple,d21-touchscreen", .data = &apple_z2_iphone8_plus_info },
 	{ .compatible = "apple,n51-touchscreen", .data = &apple_z2_n51_info },
 	{ .compatible = "apple,n61-touchscreen", .data = &apple_z2_n61_info },
@@ -6626,6 +6643,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "d101-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d101_info },
 	{ .name = "d20-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_global_info },
 	{ .name = "d201-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_gsm_info },
+	{ .name = "d79-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d79_info },
 	{ .name = "d21-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_plus_info },
 	{ .name = "n51-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n51_info },
 	{ .name = "n61-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n61_info },

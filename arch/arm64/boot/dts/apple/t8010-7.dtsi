@@ -54,6 +54,25 @@
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_mipi_dsi>;
 };
 
+/* The LCD sleeps, and its backlight is off, while the display is blanked. */
+&lcd {
+	backlight = <&dwi_bl>;
+	status = "okay";
+};
+
+&disp0 {
+	/* no DisplayPort transmitter: the back end and its panel response correction */
+	reg = <0x2 0x06200000 0x0 0x9000>,
+	      <0x2 0x06304000 0x0 0x4000>,
+	      <0x2 0x06300000 0x0 0x4000>,
+	      <0x2 0x06400000 0x0 0x4000>,
+	      <0x2 0x06500000 0x0 0x4000>;
+	reg-names = "adp", "dart0", "dart1", "be", "prc";
+	power-domains = <&ps_disp0_fe>, <&ps_disp0_be>, <&ps_mipi_dsi>;
+	apple,panel = <&lcd>;
+	status = "okay";
+};
+
 &aop_i2s_oe {
 	status = "okay";
 };
