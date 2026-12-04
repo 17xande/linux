@@ -42,6 +42,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/string.h>
@@ -92,6 +93,8 @@ struct cs42l71 {
 	bool hp_on;
 	unsigned int rcv_vol;	/* 0..CS42L71_RCV_VOL_MAX, 1 dB steps from -62 dB */
 	bool pdm_on;		/* the receiver's PDM output runs */
+	bool rcv_analog;	/* the earpiece is on the analog receiver output (RX) */
+	bool rcv_on;		/* the analog receiver output runs */
 	bool play_on;		/* XSP RX (playback) running */
 	bool cap_on;		/* XSP TX (capture) running */
 	unsigned int mic_vol;	/* 0..CS42L71_MIC_VOL_MAX, 0.5 dB steps from -6 dB */
@@ -656,6 +659,78 @@ static void cs42l71_pdm_off(struct cs42l71 *cs)
 	cs->pdm_on = false;
 }
 
+/*
+ * The receiver output of the iPhone 6s: the codec's own analog driver (ADT
+ * rx-receiver without a function-pdm_rx_control), from iOS 15.8.8's route
+ * function. The headphone driver goes down, the receiver driver (0x010001
+ * bit 2) comes up and settles, 33 ms from cold (receiver and hearing-aid
+ * drivers both down before) or 12 ms, then the DAC and the level, as on
+ * the PDM path. The hearing-aid driver (bit 3) stays down.
+ */
+static int cs42l71_rcv_on(struct cs42l71 *cs)
+{
+	static const struct cs42l71_upd pre[] = {
+		{ 0x200003, 0x7f, 0x40 },
+		{ 0x200004, 0x7f, 0x40 },
+		{ 0x010001, 0x02, 0x02 },	/* headphone driver down */
+	};
+	u8 pwr;
+	int ret;
+
+	ret = cs42l71_run_seq(cs, pre, ARRAY_SIZE(pre));
+	if (!ret)
+		ret = cs42l71_read8(cs, 0x010001, &pwr, 1);
+	if (!ret)
+		ret = cs42l71_update8(cs, 0x010001, 0x04, 0x00);	/* receiver up */
+	if (ret)
+		return ret;
+	msleep((pwr & 0x0c) == 0x0c ? 33 : 12);
+	ret = cs42l71_update8(cs, 0x010007, 0x01, 0x00);	/* DAC up */
+	if (!ret)
+		ret = cs42l71_rcv_vol_apply(cs);
+	if (!ret)
+		ret = cs42l71_update8(cs, 0x010001, 0x08, 0x08);	/* hearing-aid down */
+	if (!ret)
+		cs->rcv_on = true;
+	return ret;
+}
+
+static void cs42l71_rcv_off(struct cs42l71 *cs)
+{
+	static const struct cs42l71_upd off[] = {
+		{ 0x300000, 0x3f, 0x3f },
+		{ 0x300002, 0x3f, 0x3f },
+		{ 0x010007, 0x01, 0x01 },	/* DAC down */
+	};
+
+	cs42l71_update8(cs, 0x010001, 0x04, 0x04);	/* receiver down */
+	if (!cs->hp_on)
+		cs42l71_run_seq(cs, off, ARRAY_SIZE(off));
+	cs->rcv_on = false;
+}
+
+static int cs42l71_rcv_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc,
+			     int event)
+{
+	struct cs42l71 *cs = snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+	int ret = 0;
+
+	mutex_lock(&cs->lock);
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		if (cs->hp_on)
+			cs42l71_hp_off(cs);
+		ret = cs42l71_rcv_on(cs);
+	} else {
+		/* also after a failed power-up, which may have left the driver on */
+		cs42l71_rcv_off(cs);
+		/* the switch turned off during playback: back to the headphones */
+		if (cs->play_on && !cs->hp_on)
+			ret = cs42l71_hp_on(cs);
+	}
+	mutex_unlock(&cs->lock);
+	return ret;
+}
+
 static int cs42l71_pdm_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc,
 			     int event)
 {
@@ -966,8 +1041,8 @@ static int cs42l71_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	int ret = 0;
 
 	mutex_lock(&cs->lock);
-	/* the receiver's PDM output, if it runs, came up before the unmute */
-	if (!mute && !cs->hp_on && !cs->pdm_on)
+	/* the receiver's output, if it runs, came up before the unmute */
+	if (!mute && !cs->hp_on && !cs->pdm_on && !cs->rcv_on)
 		ret = cs42l71_hp_on(cs);
 	else if (mute && cs->hp_on)
 		cs42l71_hp_off(cs);
@@ -1186,7 +1261,7 @@ static int cs42l71_rcv_vol_put(struct snd_kcontrol *kcontrol,
 		return 0;
 	}
 	cs->rcv_vol = v;
-	if (cs->pdm_on)
+	if (cs->pdm_on || cs->rcv_on)
 		ret = cs42l71_rcv_vol_apply(cs);
 	mutex_unlock(&cs->lock);
 	return ret ?: 1;
@@ -1245,6 +1320,30 @@ static const struct snd_soc_dapm_widget cs42l71_widgets[] = {
 static const struct snd_soc_dapm_route cs42l71_routes[] = {
 	{ "PDM", NULL, "XSP RX" },
 	{ "PDMOUT", NULL, "PDM" },
+};
+
+/* The analog receiver, on boards that wire the earpiece to it */
+static const struct snd_soc_dapm_widget cs42l71_rcv_widgets[] = {
+	SND_SOC_DAPM_OUT_DRV_E("RCV", SND_SOC_NOPM, 0, 0, NULL, 0, cs42l71_rcv_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("Earpiece"),
+};
+
+static const struct snd_soc_dapm_route cs42l71_rcv_routes[] = {
+	{ "RCV", NULL, "XSP RX" },
+	{ "Earpiece", NULL, "RCV" },
+};
+
+/* A component's pin switch: SOC_DAPM_PIN_SWITCH() is for card controls */
+static const struct snd_kcontrol_new cs42l71_rcv_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Earpiece Switch",
+		.info = snd_soc_dapm_info_pin_switch,
+		.get = snd_soc_dapm_get_component_pin_switch,
+		.put = snd_soc_dapm_put_component_pin_switch,
+		.private_value = (unsigned long)"Earpiece",
+	},
 };
 
 static struct snd_soc_jack_pin cs42l71_jack_pins[] = {
@@ -1450,12 +1549,19 @@ static void cs42l71_jack_update(struct cs42l71 *cs)
 		else
 			cs42l71_htd_idle(cs);
 	}
+	cs->jack_type = type;
+	mutex_unlock(&cs->lock);
+
 	dev_info(cs->dev, "%s (0x100077 = %#04x)\n",
 		 !present ? "unplugged" :
 		 type == SND_JACK_HEADSET ? "headset with mic" : "headphones",
 		 v);
-	cs->jack_type = type;
+	/*
+	 * Outside cs->lock: the report syncs DAPM under the card's dapm_mutex,
+	 * and DAPM events of this codec take cs->lock under that mutex.
+	 */
 	snd_soc_jack_report(&cs->jack, type, SND_JACK_HEADSET | SND_JACK_BTN_0);
+	return;
 out:
 	mutex_unlock(&cs->lock);
 }
@@ -1518,7 +1624,7 @@ static irqreturn_t cs42l71_irq(int irq, void *data)
 /* Read-only view of the detect registers, to decode the plug bits. */
 static int cs42l71_jack_regs_show(struct seq_file *m, void *unused)
 {
-	struct cs42l71 *cs = dev_get_drvdata(m->private);
+	struct cs42l71 *cs = m->private;
 	static const u32 regs[] = { 0x010009, 0x01000a, 0x01000b, 0x01000c,
 				    0x03000c, 0x03000d, 0x110025, 0x140009,
 				    0x330000, 0x330008 };
@@ -1537,6 +1643,12 @@ static int cs42l71_jack_regs_show(struct seq_file *m, void *unused)
 			seq_printf(m, "%06x: %02x\n", regs[i], v);
 	mutex_unlock(&cs->lock);
 	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(cs42l71_jack_regs);
+
+static void cs42l71_debugfs_remove(void *dentry)
+{
+	debugfs_remove(dentry);
 }
 
 /*
@@ -1640,6 +1752,27 @@ static int cs42l71_component_probe(struct snd_soc_component *component)
 	 */
 	snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), "PDMOUT");
 
+	/*
+	 * The earpiece on the analog receiver output: playback goes to it
+	 * instead of the headphones while "Earpiece Switch" is on (off at
+	 * start).
+	 */
+	if (cs->rcv_analog) {
+		struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+
+		ret = snd_soc_dapm_new_controls(dapm, cs42l71_rcv_widgets,
+						ARRAY_SIZE(cs42l71_rcv_widgets));
+		if (!ret)
+			ret = snd_soc_dapm_add_routes(dapm, cs42l71_rcv_routes,
+						      ARRAY_SIZE(cs42l71_rcv_routes));
+		if (!ret)
+			ret = snd_soc_add_component_controls(component, cs42l71_rcv_controls,
+							     ARRAY_SIZE(cs42l71_rcv_controls));
+		if (ret)
+			return ret;
+		snd_soc_dapm_disable_pin(dapm, "Earpiece");
+	}
+
 	cs->jack_state = -1;
 	INIT_DELAYED_WORK(&cs->jack_work, cs42l71_jack_work);
 	cs->dbg_redetect = debugfs_create_file("cs42l71-redetect", 0200, NULL,
@@ -1718,6 +1851,7 @@ static void cs42l71_mclk_off(void *data)
 static int cs42l71_probe(struct spi_device *spi)
 {
 	struct cs42l71 *cs;
+	struct dentry *dbg;
 	u8 id[CS42L71_ID_REGS] = { };
 	bool have_ctl5;
 	u8 ctl5;
@@ -1800,11 +1934,15 @@ static int cs42l71_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(cs->dev, ret, "register init failed\n");
 
-	debugfs_create_devm_seqfile(cs->dev, "cs42l71-jack-regs", NULL,
-				    cs42l71_jack_regs_show);
+	/* in the debugfs root like the other two, and gone again on unbind */
+	dbg = debugfs_create_file("cs42l71-jack-regs", 0400, NULL, cs, &cs42l71_jack_regs_fops);
+	ret = devm_add_action_or_reset(cs->dev, cs42l71_debugfs_remove, dbg);
+	if (ret)
+		return ret;
 
 	cs->hp_vol = CS42L71_HP_VOL_DEFAULT;
 	cs->rcv_vol = CS42L71_RCV_VOL_DEFAULT;
+	cs->rcv_analog = device_property_read_bool(cs->dev, "cirrus,analog-receiver");
 	cs->mic_vol = CS42L71_MIC_VOL_DEFAULT;
 	cs->mic_src = CS42L71_SRC_AUTO;
 	cs->cap_mic = -1;
