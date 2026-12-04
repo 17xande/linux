@@ -147,8 +147,16 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 		goto abort_boot;
 	}
 
-	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
-		 want_ver);
+	/*
+	 * A coprocessor that runtime PM restarts says hello on every resume:
+	 * report the protocol once, and again only if it changes.
+	 */
+	if (rtk->version != want_ver)
+		dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
+			 want_ver);
+	else
+		dev_dbg(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
+			want_ver);
 	rtk->version = want_ver;
 
 	if (rtk->version == 10 && rtk->minor_version < 2)
