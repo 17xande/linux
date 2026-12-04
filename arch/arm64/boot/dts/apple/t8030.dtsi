@@ -221,6 +221,32 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
+			/*
+			 * The PCIe reference clock and IMX, APCIE's parent, from
+			 * the ADT's apcie clock-gates. A full iBoot leaves them
+			 * on; a boot through a patched iBSS does not, and the
+			 * PCIe DART's first register read is an SError.
+			 */
+			ps_pcie_ref: power-controller@80178 {
+				compatible = "apple,t8030-pmgr-pwrstate",
+					     "apple,t8103-pmgr-pwrstate";
+				reg = <0x80178 4>;
+				#power-domain-cells = <0>;
+				#reset-cells = <0>;
+				label = "pcie_ref";
+			};
+
+			ps_imx: power-controller@802d0 {
+				compatible = "apple,t8030-pmgr-pwrstate",
+					     "apple,t8103-pmgr-pwrstate";
+				reg = <0x802d0 4>;
+				#power-domain-cells = <0>;
+				#reset-cells = <0>;
+				label = "imx";
+				/* The NVMe, iOS's disk too, sits behind it. */
+				apple,always-on;
+			};
+
 			ps_apcie: power-controller@80378 {
 				compatible = "apple,t8030-pmgr-pwrstate",
 					     "apple,t8103-pmgr-pwrstate";
@@ -228,6 +254,7 @@
 				#power-domain-cells = <0>;
 				#reset-cells = <0>;
 				label = "apcie";
+				power-domains = <&ps_imx>;
 			};
 
 			ps_apcie_gp: power-controller@80380 {
@@ -237,7 +264,7 @@
 				#power-domain-cells = <0>;
 				#reset-cells = <0>;
 				label = "apcie_gp";
-				power-domains = <&ps_apcie>;
+				power-domains = <&ps_apcie>, <&ps_pcie_ref>;
 			};
 
 			ps_ans2: power-controller@80388 {
@@ -290,6 +317,53 @@
 			pcie_pins: pcie-pins {
 				pinmux = <APPLE_PINMUX(33, 1)>;
 			};
+		};
+
+		i2c2: i2c@235018000 {
+			compatible = "apple,t8030-i2c", "apple,i2c";
+			reg = <0x2 0x35018000 0x0 0x1000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 459 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi1: spi@235104000 {
+			compatible = "apple,t8030-spi", "apple,t8010-spi",
+				     "apple,spi";
+			reg = <0x2 0x35104000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 445 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		pinctrl_aop: pinctrl@24a820000 {
+			compatible = "apple,t8030-pinctrl",
+				     "apple,t8103-pinctrl";
+			reg = <0x2 0x4a820000 0x0 0x4000>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_aop 0 0 49>;
+			apple,npins = <49>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 196 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 198 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 199 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 200 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 201 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		spmi: spmi@23d180700 {
