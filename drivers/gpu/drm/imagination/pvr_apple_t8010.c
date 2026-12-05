@@ -151,6 +151,12 @@ static void pvr_apple_set_window(struct pvr_apple *apple)
 	writel(1, t->iop + IOP_WINDOW_ENABLE);
 }
 
+/* Where the RTKit buffers may start: after the image and its data */
+static u32 pvr_apple_t8010_fw_runtime(struct pvr_apple *apple)
+{
+	return apple->chip->fw_runtime ?: PVR_APPLE_FW_RUNTIME;
+}
+
 static int pvr_apple_t8010_init(struct pvr_apple *apple)
 {
 	struct device *dev = apple_dev(apple);
@@ -179,10 +185,10 @@ static int pvr_apple_t8010_init(struct pvr_apple *apple)
 	if (!IS_ALIGNED(t->win_dma, SZ_16K))
 		return dev_err_probe(dev, -EINVAL, "firmware window %pad not 16 KiB aligned\n",
 				     &t->win_dma);
-	t->win_next = PVR_APPLE_FW_RUNTIME;
+	t->win_next = pvr_apple_t8010_fw_runtime(apple);
 
 	/* The firmware writes into its image while it runs: the copy is for a reset */
-	err = pvr_apple_fw_load(apple, PVR_APPLE_FW_RUNTIME);
+	err = pvr_apple_fw_load(apple, pvr_apple_t8010_fw_runtime(apple));
 	if (err)
 		return err;
 	memcpy(t->win, apple->fw_image, apple->fw_size);
@@ -323,7 +329,7 @@ static void pvr_apple_t8010_restore_image(struct pvr_apple *apple)
 	/* The window as at probe: the image, zeroes after it, RTKit buffers anew */
 	memset(t->win, 0, pvr_apple_layout_init_offset());
 	memcpy(t->win, apple->fw_image, apple->fw_size);
-	t->win_next = PVR_APPLE_FW_RUNTIME;
+	t->win_next = pvr_apple_t8010_fw_runtime(apple);
 	wmb();
 }
 
@@ -341,8 +347,37 @@ static void pvr_apple_t8010_write_compute(struct pvr_apple *apple, u32 seq, u64 
 	pvr_apple_layout_write_compute_job(apple->heap, seq, stream, ctx_state);
 }
 
+/*
+ * The firmware's per-cluster and per-pipe register counts. The A10's G9P
+ * loads six clusters and 0xfc0 for two pipes; the A10X's G9G loads twelve
+ * clusters and three pipes (Start3D's loads at fw 0xc02c-0xc2c2, StartTA's
+ * clusters up to fw 0xb164), so every Start3D slot after 0xfc0 moves by one
+ * word. The
+ * userspace extension carries one value per A10 cluster; the clusters are
+ * set alike, so cluster n takes value n % 6.
+ */
+struct pvr_apple_t8010_regs {
+	unsigned int clusters;
+	unsigned int pipes;
+	/*
+	 * StartTA's 64-bit block in the geometry job record, which the
+	 * firmware takes by pointer: the A10's 28 words fit at +0x800, before
+	 * the scratch words at +0x900; the A10X's 34 do not, and go to +0x780.
+	 */
+	u32 ta_regs64;
+};
+
+static const struct pvr_apple_t8010_regs pvr_apple_t8010_regs = {
+	.clusters = 6, .pipes = 2, .ta_regs64 = 0x800,
+};
+static const struct pvr_apple_t8010_regs pvr_apple_t8011_regs = {
+	.clusters = 12, .pipes = 3, .ta_regs64 = 0x780,
+};
+
+#define APPLE_EXT_CLUSTERS	6
+
 static void pvr_apple_geom_job_init(struct pvr_apple_ta_job *ta, const struct pvr_apple_cmd_geom *cmd,
-				    struct pvr_hwrt_data *hwrt)
+				    struct pvr_hwrt_data *hwrt, const struct pvr_apple_t8010_regs *layout)
 {
 	const struct pvr_hwrt_dataset *set = hwrt->hwrt_dataset;
 	const struct rogue_fwif_hwrtdata_common *common = &set->common;
@@ -372,7 +407,10 @@ static void pvr_apple_geom_job_init(struct pvr_apple_ta_job *ta, const struct pv
 	ta->regs64[14] = apple->vdm_call_stack;			/* 0x418 */
 	ta->regs64[15] = cmd->cmd.regs.vdm_ctrl_stream_base;	/* 0x408 */
 	memcpy(&ta->regs64[16], apple->pds_state, sizeof(apple->pds_state));
-	memcpy(&ta->regs64[22], apple->cluster, sizeof(apple->cluster));
+	for (unsigned int i = 0; i < layout->clusters; i++)
+		ta->regs64[22 + i] = apple->cluster[i % APPLE_EXT_CLUSTERS];	/* 0x11030 */
+	ta->regs64_count = 22 + layout->clusters;
+	ta->regs64_offset = layout->ta_regs64;
 
 	mutex_lock(&fl->lock);
 	offset = (u64)(fl->max_pages - fl->current_pages) * sizeof(u32);
@@ -386,10 +424,13 @@ static void pvr_apple_geom_job_init(struct pvr_apple_ta_job *ta, const struct pv
 
 /* Start3D's register blocks from the Rogue fragment command and the Apple extension */
 static void pvr_apple_frag_job_init(struct pvr_apple_3d_job *frag,
-				    const struct pvr_apple_cmd_frag *cmd, struct pvr_hwrt_data *hwrt)
+				    const struct pvr_apple_cmd_frag *cmd, struct pvr_hwrt_data *hwrt,
+				    const struct pvr_apple_t8010_regs *layout)
 {
 	const struct rogue_fwif_frag_regs *regs = &cmd->cmd.regs;
 	const struct pvr_apple_frag_regs *apple = &cmd->apple;
+	u64 *r64 = frag->regs64;
+	unsigned int i, n = 0;
 
 	memset(frag, 0, sizeof(*frag));
 	frag->regs32[0] = hwrt->hwrt_dataset->common.isp_mtile_size;	/* 0xf18 */
@@ -404,40 +445,58 @@ static void pvr_apple_frag_job_init(struct pvr_apple_3d_job *frag,
 	frag->regs32[10] = apple->r_fd8;
 	frag->regs32[11] = apple->r_4070;
 	memcpy(&frag->regs32[12], apple->line, sizeof(apple->line));
-	frag->regs64[0] = apple->isp_sample_pos;			/* 0xfa8 */
-	frag->regs64[1] = regs->isp_scissor_base;			/* 0xfb0 */
-	frag->regs64[2] = regs->isp_dbias_base;				/* 0xfb8 */
-	frag->regs64[3] = regs->isp_oclqry_base;			/* 0xfc0, pipe 0 */
-	frag->regs64[4] = regs->isp_oclqry_base;			/* 0xfc0, pipe 1 */
+	r64[n++] = apple->isp_sample_pos;			/* 0xfa8 */
+	r64[n++] = regs->isp_scissor_base;			/* 0xfb0 */
+	r64[n++] = regs->isp_dbias_base;			/* 0xfb8 */
+	for (i = 0; i < layout->pipes; i++)
+		r64[n++] = regs->isp_oclqry_base;		/* 0xfc0, per pipe */
 	/*
 	 * Depth load and store bases, then stencil's (measured: the depth
 	 * store reaches memory only with the base in 0xf58)
 	 */
-	frag->regs64[5] = regs->isp_zlsctl;				/* 0xf48 */
-	frag->regs64[6] = regs->isp_zload_store_base;			/* 0xf50 Z load */
-	frag->regs64[7] = regs->isp_zload_store_base;			/* 0xf58 Z store */
-	frag->regs64[8] = regs->isp_stencil_load_store_base;		/* 0xf60 S load */
-	frag->regs64[9] = regs->isp_stencil_load_store_base;		/* 0xf68 S store */
-	frag->regs64[10] = apple->isp_rgn;				/* 0xf28 */
-	memcpy(&frag->regs64[11], apple->pds_bgnd, sizeof(apple->pds_bgnd));
-	frag->regs64[15] = regs->isp_aa;				/* 0xf30 */
-	memcpy(&frag->regs64[16], apple->cluster0, sizeof(apple->cluster0));
-	memcpy(&frag->regs64[22], apple->cluster1, sizeof(apple->cluster1));
-	frag->regs64[28] = apple->r_fd0;
+	r64[n++] = regs->isp_zlsctl;				/* 0xf48 */
+	r64[n++] = regs->isp_zload_store_base;			/* 0xf50 Z load */
+	r64[n++] = regs->isp_zload_store_base;			/* 0xf58 Z store */
+	r64[n++] = regs->isp_stencil_load_store_base;		/* 0xf60 S load */
+	r64[n++] = regs->isp_stencil_load_store_base;		/* 0xf68 S store */
+	r64[n++] = apple->isp_rgn;				/* 0xf28 */
+	for (i = 0; i < ARRAY_SIZE(apple->pds_bgnd); i++)
+		r64[n++] = apple->pds_bgnd[i];			/* 0x6a0 ... 0x6b8 */
+	r64[n++] = regs->isp_aa;				/* 0xf30 */
+	for (i = 0; i < layout->clusters; i++)
+		r64[n++] = apple->cluster0[i % APPLE_EXT_CLUSTERS];	/* 0x11020 */
+	for (i = 0; i < layout->clusters; i++)
+		r64[n++] = apple->cluster1[i % APPLE_EXT_CLUSTERS];	/* 0x11080 */
+	r64[n++] = apple->r_fd0;				/* 0xfd0 */
+	frag->regs64_count = n;
 }
 
 static void pvr_apple_t8010_prepare_geom(void *hw, struct pvr_job *job)
 {
 	union pvr_apple_t8010_render_job *render = hw;
 
-	pvr_apple_geom_job_init(&render->ta, job->cmd, job->hwrt);
+	pvr_apple_geom_job_init(&render->ta, job->cmd, job->hwrt, &pvr_apple_t8010_regs);
+}
+
+static void pvr_apple_t8011_prepare_geom(void *hw, struct pvr_job *job)
+{
+	union pvr_apple_t8010_render_job *render = hw;
+
+	pvr_apple_geom_job_init(&render->ta, job->cmd, job->hwrt, &pvr_apple_t8011_regs);
 }
 
 static void pvr_apple_t8010_prepare_frag(void *hw, struct pvr_job *job)
 {
 	union pvr_apple_t8010_render_job *render = hw;
 
-	pvr_apple_frag_job_init(&render->frag, job->cmd, job->hwrt);
+	pvr_apple_frag_job_init(&render->frag, job->cmd, job->hwrt, &pvr_apple_t8010_regs);
+}
+
+static void pvr_apple_t8011_prepare_frag(void *hw, struct pvr_job *job)
+{
+	union pvr_apple_t8010_render_job *render = hw;
+
+	pvr_apple_frag_job_init(&render->frag, job->cmd, job->hwrt, &pvr_apple_t8011_regs);
 }
 
 static void pvr_apple_t8010_write_geom(struct pvr_apple *apple, u32 seq, const void *hw)
@@ -485,6 +544,38 @@ const struct pvr_apple_chip pvr_apple_chip_t8010 = {
 	.write_compute = pvr_apple_t8010_write_compute,
 	.prepare_geom = pvr_apple_t8010_prepare_geom,
 	.prepare_frag = pvr_apple_t8010_prepare_frag,
+	.write_geom = pvr_apple_t8010_write_geom,
+	.write_frag = pvr_apple_t8010_write_frag,
+	.report_hang = pvr_apple_t8010_report_hang,
+};
+
+/*
+ * The A10X (T8011): the A10's register windows and RTKit build, with its own
+ * G9G firmware (AGXFirmwareKextG9GRTBuddy).
+ */
+const struct pvr_apple_chip pvr_apple_chip_t8011 = {
+	.fw_name = "apple/gfx-t8011.bin",
+	/* Its data ends at 0x8ff04 (start-up literal at 0x470), 0x1000 past the A10's */
+	.fw_runtime = 0x90000,
+	.perf_state_max = 4,	/* live ADT sgx: 426, 616, 848 and 1086 MHz */
+	.compute_slots = APPLE_JOB_SLOTS,
+	.render_job_size = sizeof(union pvr_apple_t8010_render_job),
+	.geom_stream = &pvr_apple_cmd_geom_stream,
+	.frag_stream = &pvr_apple_cmd_frag_stream,
+	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_APPLE,
+	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_APPLE_REGS,
+	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_APPLE,
+	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_APPLE_REGS,
+	.init = pvr_apple_t8010_init,
+	.boot = pvr_apple_t8010_boot,
+	.start = pvr_apple_t8010_start,
+	.stop = pvr_apple_t8010_stop,
+	.idle = pvr_apple_t8010_idle,
+	.restore_image = pvr_apple_t8010_restore_image,
+	.kick = pvr_apple_t8010_kick,
+	.write_compute = pvr_apple_t8010_write_compute,
+	.prepare_geom = pvr_apple_t8011_prepare_geom,
+	.prepare_frag = pvr_apple_t8011_prepare_frag,
 	.write_geom = pvr_apple_t8010_write_geom,
 	.write_frag = pvr_apple_t8010_write_frag,
 	.report_hang = pvr_apple_t8010_report_hang,
