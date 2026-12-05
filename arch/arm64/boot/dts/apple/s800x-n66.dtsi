@@ -27,3 +27,13 @@
 &wifi0 {
 	brcm,board-type = "apple,pinotnoir";
 };
+
+/*
+ * The cameras: ADT isp sensor-type. The 6s Plus adds the rear camera's
+ * optical stabiliser (ADT has-sphere, function-sphere_buck_mode GPIO 111,
+ * function-focus_subdev GPIO 47), which the firmware drives; the driver does
+ * not touch those lines.
+ */
+&isp {
+	apple,platform-id = <0x82>;
+};
