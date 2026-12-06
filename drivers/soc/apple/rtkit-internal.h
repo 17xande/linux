@@ -39,6 +39,7 @@ struct apple_rtkit {
 	int version;
 	u16 minor_version;
 	u8 app_ep_start;
+	unsigned int hello_delay_ms;
 
 	unsigned int iop_power_state;
 	unsigned int ap_power_state;
