@@ -5,6 +5,7 @@
  */
 
 #include <linux/crc32.h>
+#include <linux/delay.h>
 #include "rtkit-internal.h"
 
 enum {
@@ -118,6 +119,7 @@ static int apple_rtkit_management_send(struct apple_rtkit *rtk, u8 type,
 static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 {
 	u64 reply;
+	unsigned int delay_ms = READ_ONCE(rtk->hello_delay_ms);
 
 	int min_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MINVER, msg);
 	int max_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MAXVER, msg);
@@ -166,6 +168,9 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 		rtk->app_ep_start = APPLE_RTKIT_APP_ENDPOINT_START_V10_2;
 	else
 		rtk->app_ep_start = APPLE_RTKIT_APP_ENDPOINT_START_V11;
+
+	if (delay_ms)
+		msleep(delay_ms);
 
 	/* Protocol 10 echoes the minor version the firmware offered. */
 	reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER,
@@ -715,6 +720,12 @@ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint)
 	return apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_STARTEP, msg);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_start_ep);
+
+void apple_rtkit_set_hello_delay(struct apple_rtkit *rtk, unsigned int delay_ms)
+{
+	WRITE_ONCE(rtk->hello_delay_ms, delay_ms);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_set_hello_delay);
 
 struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 					    const char *mbox_name, int mbox_idx,
