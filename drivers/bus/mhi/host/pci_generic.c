@@ -10,6 +10,7 @@
 
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/iommu.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -59,6 +60,12 @@ struct mhi_pci_dev_info {
 	unsigned int dma_data_width;
 	unsigned int vf_dma_data_width;
 	unsigned int mru_default;
+	/*
+	 * Size of the MHI control and data windows (MHICTRLBASE..LIMIT,
+	 * MHIDATABASE..LIMIT), at the top of the device's IOVA space;
+	 * 0 for the whole DMA mask.
+	 */
+	u64 mhi_window;
 	bool sideband_wake;
 	bool no_m3;
 	bool reset_on_remove;
@@ -949,7 +956,66 @@ static const struct mhi_pci_dev_info mhi_netprisma_fcun69_info = {
 };
 
 /* Keep the list sorted based on the PID. New VID should be added as the last entry */
+/*
+ * Apple Mav13 (Qualcomm MDM9635 class) on the iPhone 6s / 6s Plus, as described by
+ * iOS's AppleBasebandPCIMAVControl "MHIDeviceLegacy" descriptor: ring sizes are the iOS
+ * byte sizes divided by the 16-byte element size. The boot ROM takes SBL1 over BHI; SBL1
+ * then loads the other images over Sahara (channels 2/3), with Apple's extensions, from
+ * userspace.
+ */
+static const struct mhi_channel_config mhi_apple_mav13_channels[] = {
+	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 128, 2),
+	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 128, 2),
+	MHI_CHANNEL_CONFIG_UL(14, "QMI", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 1),
+	MHI_CHANNEL_CONFIG_UL(32, "DUN", 128, 2),
+	MHI_CHANNEL_CONFIG_DL(33, "DUN", 128, 2),
+	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 512, 3),
+	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 1024, 4),
+};
+
+static struct mhi_event_config mhi_apple_mav13_events[] = {
+	MHI_EVENT_CONFIG_CTRL(0, 64),
+	MHI_EVENT_CONFIG_SW_DATA(1, 256),
+	MHI_EVENT_CONFIG_SW_DATA(2, 512),
+	MHI_EVENT_CONFIG_HW_DATA(3, 1024, 100),
+	MHI_EVENT_CONFIG_HW_DATA(4, 2048, 101),
+};
+
+static const struct mhi_controller_config mhi_apple_mav13_config = {
+	.max_channels = 128,
+	.timeout_ms = 20000,
+	.num_channels = ARRAY_SIZE(mhi_apple_mav13_channels),
+	.ch_cfg = mhi_apple_mav13_channels,
+	.num_events = ARRAY_SIZE(mhi_apple_mav13_events),
+	.event_cfg = mhi_apple_mav13_events,
+};
+
+static const struct mhi_pci_dev_info mhi_apple_mav13_info = {
+	.name = "apple-mav13",
+	.fw = "apple/mav13/sbl1.mbn",
+	.config = &mhi_apple_mav13_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 32,
+	/*
+	 * mhi_net keeps every IP_HW0 downlink element (1024) filled, and each
+	 * buffer can span one DART page more than its size. 2 KiB buffers take
+	 * at most 4 MiB of the 16 MiB window, leaving room for the QMI, DIAG
+	 * and DUN buffers; larger packets arrive as chained overflow buffers.
+	 */
+	.mru_default = SZ_2K,
+	/* SBL stays in READY with the full 4 GiB window; iOS gives it 16 MiB */
+	.mhi_window = SZ_16M,
+	.sideband_wake = false,
+	.no_m3 = true,
+};
+
 static const struct pci_device_id mhi_pci_id_table[] = {
+	/* Apple Mav13 (MDM9635 class), iPhone 6s */
+	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0300),
+		.driver_data = (kernel_ulong_t) &mhi_apple_mav13_info },
 	{PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0116),
 		.driver_data = (kernel_ulong_t) &mhi_qcom_sa8775p_info },
 	/* Telit FN920C04 (sdx35) */
@@ -1397,6 +1463,19 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->cntrl_dev = &pdev->dev;
 	mhi_cntrl->iova_start = 0;
 	mhi_cntrl->iova_stop = (dma_addr_t)DMA_BIT_MASK(dma_data_width);
+	if (info->mhi_window) {
+		struct iommu_domain *domain = iommu_get_domain_for_dev(&pdev->dev);
+		dma_addr_t end = mhi_cntrl->iova_stop;
+
+		/*
+		 * Top of the IOVA space, where the DMA API allocates first: the
+		 * rings, contexts and buffers of one device stay inside it.
+		 */
+		if (domain && domain->geometry.force_aperture)
+			end = min_t(dma_addr_t, end, domain->geometry.aperture_end);
+		mhi_cntrl->iova_stop = end;
+		mhi_cntrl->iova_start = end - info->mhi_window + 1;
+	}
 	mhi_cntrl->fw_image = info->fw;
 	mhi_cntrl->edl_image = info->edl;
 	mhi_cntrl->no_m3 = info->no_m3;
