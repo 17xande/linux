@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple S8003 (A9) on-die temperature sensors.
+ * Apple S8000/S8003 (A9) and T8010 (A10) on-die temperature sensors.
  *
  * The register interface follows iOS's AppleT700XTempSensor ("tempsensor,
  * s8000"): AppleT700XTempSensor_start at 0xfffffff005f1a424 and
@@ -11,17 +11,26 @@
  *
  * Each sensor accumulates samples between a "start" (CTL0 set, bit 3) and a
  * "freeze" (CTL0 clear, bit 3). A read freezes the accumulator, reads the
- * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits)
+ * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits),
+ * the interval's hottest and coolest codes (BK1, Q6 in bits 31:16 and 15:0)
  * and the sample count, and starts the next interval, as iOS's timer
  * callback does.
+ *
+ * The A10 (T8010, "tempsensor,t8010" in the Apple device tree) has the same
+ * sensor blocks, matched to the same iOS class, at other offsets: the result
+ * registers sit at 0x4000 in each page, and the CPU complex page has 64-bit
+ * registers ("reg-64-bit"), which this driver accesses 64 bits wide as iOS
+ * does.
  */
 
 #include <linux/bits.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/jiffies.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
 
@@ -33,6 +42,8 @@
 #define S8003_COUNT_OVERFLOW	BIT(31)
 /* Shorter intervals may not have accumulated a sample yet. */
 #define S8003_MIN_INTERVAL_MS	100
+/* SOC0..SOC2, then TCC0..TCC2 */
+#define S8003_SENSORS		6
 
 enum s8003_page {
 	S8003_PAGE_SOC,		/* PMGR sensors */
@@ -46,6 +57,8 @@ enum s8003_page {
  * @ctl_set: CTL0 set register
  * @ctl_clear: CTL0 clear register
  * @bk: result register
+ * @bk1: interval maximum (31:16) and minimum (15:0) register, or 0 if
+ *	 the interval maximum is not used
  * @count: accumulated sample count
  * @sign_bit: sign bit of the Q6 value (14 for sensor-accuracy 2, else 15)
  */
@@ -54,19 +67,58 @@ struct s8003_sensor_desc {
 	u16 ctl_set;
 	u16 ctl_clear;
 	u16 bk;
+	u16 bk1;
 	u16 count;
 	u8 sign_bit;
 };
 
 /*
  * Sensor IDs are the hardware channels: SOC0..SOC2, then TCC0..TCC2.
- * Only SOC0, SOC1 and TCC2 have been checked against live readings on
- * J71t; the other three are not exposed until their mapping is.
+ * SOC0, SOC1 and TCC2 have been checked against live readings on J71t,
+ * TCC0 and TCC1 on an iPhone 6s Plus (N66), where TCC1 is the hottest of
+ * the CPU complex sensors under load. SOC2 never reads valid on the N66
+ * and is not exposed.
  */
-static const struct s8003_sensor_desc s8003_sensors[] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
+static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x01c, 0x024, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x11c, 0x124, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x028, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x068, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x228, 0x238, 15 },
+};
+
+/*
+ * The T8010 offsets are the J171 (iPad 7) device tree's sensor-offset-*
+ * properties: CTL0 set and clear and the sample count as on the A9, the
+ * result (readBK) at 0x4000 + 0x10 per sensor, and its interval maximum and
+ * minimum (readBK1) 4 bytes after it in the power manager page and 8 bytes
+ * after it in the CPU complex page. SOC2 is left out as on the A9.
+ */
+static const struct s8003_sensor_desc t8010_sensors[S8003_SENSORS] = {
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x4004, 0x01c, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x4014, 0x11c, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x4008, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x4018, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x4028, 0x238, 15 },
+};
+
+/**
+ * struct s8003_thermal_data - one SoC's sensor blocks
+ * @sensors: sensor channels, indexed by sensor ID; unused IDs have no @bk
+ * @tcc_64bit: the CPU complex page has 64-bit registers
+ */
+struct s8003_thermal_data {
+	const struct s8003_sensor_desc *sensors;
+	bool tcc_64bit;
+};
+
+static const struct s8003_thermal_data s8003_data = {
+	.sensors = s8003_sensors,
+};
+
+static const struct s8003_thermal_data t8010_data = {
+	.sensors = t8010_sensors,
+	.tcc_64bit = true,
 };
 
 struct s8003_thermal;
@@ -82,30 +134,78 @@ struct s8003_sensor {
 
 struct s8003_thermal {
 	void __iomem *page[S8003_PAGES];
-	struct s8003_sensor sensor[ARRAY_SIZE(s8003_sensors)];
+	bool wide[S8003_PAGES];
+	struct s8003_sensor sensor[S8003_SENSORS];
 };
+
+/* The registers' bits are all in the low 32 bits, also on a 64-bit page. */
+static u32 s8003_read(struct s8003_thermal *priv, enum s8003_page page,
+		      u16 reg)
+{
+	if (priv->wide[page])
+		return lower_32_bits(readq(priv->page[page] + reg));
+	return readl(priv->page[page] + reg);
+}
+
+static void s8003_write(struct s8003_thermal *priv, enum s8003_page page,
+			u16 reg, u32 val)
+{
+	if (priv->wide[page])
+		writeq(val, priv->page[page] + reg);
+	else
+		writel(val, priv->page[page] + reg);
+}
 
 static int s8003_sample(struct s8003_sensor *s)
 {
 	const struct s8003_sensor_desc *d = s->desc;
-	void __iomem *base = s->priv->page[d->page];
-	u32 ctl, bk, count;
-	int temp;
+	struct s8003_thermal *priv = s->priv;
+	u32 ctl, bk, bk1 = 0, count;
+	int temp, max, min;
 
-	writel(S8003_CTL0_ACCUMULATE, base + d->ctl_clear);
-	ctl = readl(base + d->ctl_set);
-	bk = readl(base + d->bk);
-	count = readl(base + d->count);
-	writel(S8003_CTL0_ACCUMULATE, base + d->ctl_set);
+	s8003_write(priv, d->page, d->ctl_clear, S8003_CTL0_ACCUMULATE);
+	ctl = s8003_read(priv, d->page, d->ctl_set);
+	bk = s8003_read(priv, d->page, d->bk);
+	if (d->bk1)
+		bk1 = s8003_read(priv, d->page, d->bk1);
+	count = s8003_read(priv, d->page, d->count);
+	s8003_write(priv, d->page, d->ctl_set, S8003_CTL0_ACCUMULATE);
 
 	if (!(ctl & S8003_CTL0_ENABLE) || !(bk & S8003_BK_VALID) ||
 	    !count || (count & S8003_COUNT_OVERFLOW))
 		return -EAGAIN;
 
 	temp = sign_extend32(bk, d->sign_bit) * 1000 / 64;
-	/* Reject impossible codes; iOS substitutes 30 C instead. */
-	if (temp < -40000 || temp > 150000)
+	/*
+	 * Report the hottest code of the interval. Under load the CPU
+	 * sensors swing by 10 C and more within 100 ms, so the last code
+	 * alone often catches a dip, and a dip below the trip's hysteresis
+	 * makes step_wise release the CPUs while the die is still hot.
+	 * A new interval starts with BK1 at -25 C (max) and 125 C (min),
+	 * and BK1 can lag the count by one sample: use it only when the
+	 * pair is ordered, and never report less than the last code.
+	 */
+	if (d->bk1 && count >= 2) {
+		max = sign_extend32(bk1 >> 16, d->sign_bit) * 1000 / 64;
+		min = sign_extend32(bk1, d->sign_bit) * 1000 / 64;
+		if (min <= max && max > temp)
+			temp = max;
+	}
+	/*
+	 * Reject impossible codes; iOS substitutes 30 C instead. Except a
+	 * code above 150 C right after a reading of 100 C or more: that is
+	 * a sensor at the end of its range (the TCC sensors read 160.8 C
+	 * just before an N66 reset itself), so report 150 C and keep the
+	 * zone hot instead of failing its reads. A lone high code from a
+	 * cool sensor stays an error, so it cannot trip the critical trip.
+	 */
+	if (temp < -40000)
 		return -ERANGE;
+	if (temp > 150000) {
+		if (!s->valid || s->temp < 100000)
+			return -ERANGE;
+		temp = 150000;
+	}
 
 	s->temp = temp;
 	s->sampled = jiffies;
@@ -142,13 +242,19 @@ static const struct thermal_zone_device_ops s8003_thermal_ops = {
 static int s8003_thermal_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct s8003_thermal_data *data;
 	struct s8003_thermal *priv;
 	unsigned int i;
 	int ret;
 
+	data = of_device_get_match_data(dev);
+	if (!data)
+		return -ENODEV;
+
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	priv->wide[S8003_PAGE_TCC] = data->tcc_64bit;
 
 	priv->page[S8003_PAGE_SOC] = devm_platform_ioremap_resource_byname(pdev, "soc");
 	if (IS_ERR(priv->page[S8003_PAGE_SOC]))
@@ -157,8 +263,8 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->page[S8003_PAGE_TCC]))
 		return PTR_ERR(priv->page[S8003_PAGE_TCC]);
 
-	for (i = 0; i < ARRAY_SIZE(s8003_sensors); i++) {
-		const struct s8003_sensor_desc *d = &s8003_sensors[i];
+	for (i = 0; i < S8003_SENSORS; i++) {
+		const struct s8003_sensor_desc *d = &data->sensors[i];
 		struct s8003_sensor *s = &priv->sensor[i];
 		struct thermal_zone_device *tz;
 
@@ -172,8 +278,8 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 			return ret;
 
 		/* Enable conversion and start accumulating, as iOS does. */
-		writel(S8003_CTL0_ENABLE | S8003_CTL0_ACCUMULATE,
-		       priv->page[d->page] + d->ctl_set);
+		s8003_write(priv, d->page, d->ctl_set,
+			    S8003_CTL0_ENABLE | S8003_CTL0_ACCUMULATE);
 
 		tz = devm_thermal_of_zone_register(dev, i, s, &s8003_thermal_ops);
 		if (IS_ERR(tz)) {
@@ -193,7 +299,8 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id s8003_thermal_of_match[] = {
-	{ .compatible = "apple,s8003-thermal" },
+	{ .compatible = "apple,s8003-thermal", .data = &s8003_data },
+	{ .compatible = "apple,t8010-thermal", .data = &t8010_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s8003_thermal_of_match);
@@ -207,6 +314,6 @@ static struct platform_driver s8003_thermal_driver = {
 };
 module_platform_driver(s8003_thermal_driver);
 
-MODULE_DESCRIPTION("Apple S8003 on-die temperature sensors");
+MODULE_DESCRIPTION("Apple A9 and A10 on-die temperature sensors");
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");
