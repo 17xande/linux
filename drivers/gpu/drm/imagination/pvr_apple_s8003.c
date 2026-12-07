@@ -6503,8 +6503,12 @@ static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	}
 	/* the A9's partition words (+0x108..+0x130) and zls[5] (+0x138) land in the A8X loader's 0xe020[6..7] / 0xe080[0..4]: Apple's kext form is 0 outside partition mode */
 	memset(w + 0x108, 0, 0x50);
+	put64(w + 0x1d8, g->zls[5]);
 	/* usc_sr_size (bits 9-14) counted at twice the unit: 0x202 -> 0x402; the other fields, as the undocumented bits 15 and up, stay */
 	put32(w + 0x3bc, (g->eot[2] & ~(0x3fu << 9)) | (((((g->eot[2] >> 9) & 0x3f) * 2) & 0x3f) << 9));
+	put32(w + 0x3c0, 0x0003700f);
+	put32(w + 0x3c4, g->pixel_output_width == 8 ? 0x3e :
+			 g->pixel_output_width == 4 ? 0x3d : 0x1fc);
 	put32(w + 0x3c8, max(1u, 0x2000u / ((g->pixel_output_width ?: 2) << 10)));	/* half the A9's count: 4 at width 2 */
 	return 0;
 }
@@ -6553,6 +6557,7 @@ static int t7001_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
 			vm->slot[0], true, seq, ta_addr + S8003_CH_STAMP + 4, vm->t7000.ta_seq, true, 0, true);
+	s->t7000_frag_vm = vm;
 	vm->t7000.open = false;
 	apple->frag_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_FRAG, (2 * seq) % S8003_CH_ENTRIES);
@@ -8233,10 +8238,6 @@ static const struct drm_pvr_heap t7000_heaps[] = {
 const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 	.fw_name = "apple/gfx-t7000.bin",
 	T7000_CHIP_COMMON
-	/*
-	 * Only the A8's fragment job records the last fragment memory the
-	 * eviction veto relies on (t7000_frag_vm); the A8X's does not yet.
-	 */
 	.vm_evictable = t7000_vm_evictable,
 };
 
@@ -8244,6 +8245,7 @@ const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 const struct pvr_apple_chip pvr_apple_chip_t7001 = {
 	.fw_name = "apple/gfx-t7001.bin",
 	T7000_CHIP_COMMON
+	.vm_evictable = t7000_vm_evictable,
 };
 
 /*

@@ -41,6 +41,14 @@
 		clock-output-names = "nco_ref";
 	};
 
+	spi1_clk: clock-spi1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		/* ADT clock ID 0x12c: clock-frequencies[44]. */
+		clock-frequency = <60000000>;
+		clock-output-names = "spi1";
+	};
+
 	spi3_clk: clock-spi3 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -261,6 +269,53 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The camera ISP (ADT isp, "isp,t7001" with the "isp,s5l8960x"
+		 * fallback): the A7's register windows and four interrupts, AIC
+		 * 91-94 as on the A8, the PMGR's ISP and sensor domains, and the
+		 * sensors' reference clocks at the version 4 address. The board
+		 * files add the pins, the shutdown GPIOs and the platform id.
+		 */
+		isp: isp@205b00000 {
+			compatible = "apple,t7001-isp";
+			reg = <0x2 0x05b00000 0x0 0x22000>,
+			      <0x2 0x05b28000 0x0 0x118000>,
+			      <0x2 0x0e010218 0x0 0x8>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 91 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 92 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 93 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 94 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>, <&ps_ispsens0>, <&ps_ispsens1>;
+			power-domain-names = "sys", "sens0", "sens1";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			status = "disabled";
+		};
+
+		/*
+		 * The ISP's DART and the SMMU in front of it (ADT dart-isp,
+		 * "dart,t7001" with the "dart,s5l8960x" fallback, AIC 95), as on
+		 * the A7 but with the A8's fetch-config. Apple's ADT leaves it to
+		 * the camera driver to power up, so the boards enable it
+		 * together with the ISP.
+		 */
+		dart_isp: iommu@205b22000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05b22000 0x0 0x2000>,
+			      <0x2 0x05b24000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 95 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,t7001-ans", "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
@@ -288,6 +343,30 @@
 		i2s_switch: syscon@20a003000 {
 			compatible = "apple,t7001-i2s-switch", "syscon";
 			reg = <0x2 0x0a003000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/*
+		 * MCA0: Apple's mca,t7001 with the A7's mca,s5l8950x fallback,
+		 * mca-version 1. Its i2s_route (aud0 to pin0), MCLK word and
+		 * SmartIO endpoints (ADT dma-channels: 0x28 TX, 0x29 RX, FIFO
+		 * 0xcc, trigger 0xac) are the A7's, so it takes the A7's codec
+		 * link. Only its address and interrupt differ.
+		 */
+		mca0: mca@20a0a0000 {
+			compatible = "apple,s5l8960x-mca";
+			reg = <0x2 0x0a0a0000 0x0 0x4000>,
+			      <0x2 0x0a002000 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 169 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca0>;
+			dmas = <&sio 0x28>, <&sio 0x29>;
+			dma-names = "tx", "rx";
+			apple,i2s-switch = <&i2s_switch 0 0>;
+			#clock-cells = <0>;
+			clock-output-names = "mca0-mclk";
+			#sound-dai-cells = <0>;
 			status = "disabled";
 		};
 
@@ -430,6 +509,18 @@
 			pinctrl-0 = <&i2c3_pins>;
 			pinctrl-names = "default";
 			power-domains = <&ps_i2c3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi1: spi@20a084000 {
+			compatible = "apple,t7000-spi", "apple,spi";
+			reg = <0x2 0x0a084000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 153 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi1_clk>;
+			power-domains = <&ps_spi1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -674,3 +765,11 @@
 };
 
 #include "t7001-pmgr.dtsi"
+
+/*
+ * Storage stays powered across system sleep, as on A7 and A8: with ps_ans
+ * off, storage I/O stalls for 90+ seconds after wake.
+ */
+&ps_ans {
+	apple,always-on;
+};

@@ -113,8 +113,25 @@
 	compatible = "apple,s5l8965x-gpu", "apple,s5l8960x-gpu";
 };
 
+/*
+ * The panel supply: ADT displayport function-lcd_ldo, AP GPIO 23, the same
+ * on the J71, J72 and J73. iBoot leaves it on; simpledrm keeps it on while
+ * awake and turns it off in system sleep, as iOS does. The panel picks the
+ * running eDP stream up again when it comes back.
+ */
+/ {
+	panel_ldo: regulator-panel-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-ldo";
+		gpio = <&pinctrl 23 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0 &ps_dp>;
+	lcd-supply = <&panel_ldo>;
 };
 
 &i2c0 {
@@ -488,4 +505,43 @@
 &ps_dp {
 	apple,always-on;
 	apple,manual-pm;
+};
+
+/*
+ * The cameras (ADT isp, the same on the J71, J72 and J73): the rear and
+ * front sensors' shutdown lines (function-sensor_shutdown and _shutdown2)
+ * and their reference clock pads (function-sensor_extclk and _extclk2), the
+ * same pins as on the iPad mini 2. The ADT names no camera supplies. The
+ * .dts files add the platform id.
+ */
+&pinctrl {
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(89, 0)>,
+			 <APPLE_PINMUX(93, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(89, 1)>,
+			 <APPLE_PINMUX(93, 1)>;
+	};
+
+	isp_refclk_f2: isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(89, 2)>,
+			 <APPLE_PINMUX(93, 2)>;
+	};
+};
+
+&isp {
+	rear-shutdown-gpios = <&pinctrl 88 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl 92 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s5l8960x.bin";
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
 };
